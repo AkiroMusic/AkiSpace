@@ -136,18 +136,18 @@ Get-NetFirewallRule | Where-Object {$_.DisplayName -like "*RDP*"} | Format-Table
 ## Architecture
 
 ```
-Main Desktop (Session 1, Your Account)                  Clone Session (Session 2, AkiSpaceUser)
-┌────────────────────────────┐                ┌──────────────────────────┐
-│ AkiSpace Main Window       │                │  Target App (Fullscreen/ │
-│  ├─ RdpActiveXHost         │                │                          │
-│  │   (MsRdpClient11 Embed)  │◄─RDP 127.0.0.1►│  Independent Desktop     │
-│  ├─ RawInputMonitor (STA)  │                │                          │
-│  │   └─ WM_INPUT Relative  │                │  Mouse Replay (SendInput) │
-│  └─ MouseForwarder         │                │  (--agent)   │
-│      └─ Accumulate+10ms Batch│──Named Pipe──►│                          │
-│      └─ ClipCursor+Hide    │                │                          │
-│      └─ Alt Release        │                │                          │
-└────────────────────────────┘                └──────────────────────────┘
+Main Desktop (Session 1, Your Account)         Clone Session (Session 2, AkiSpaceUser)
+  ┌───────────────────────────────┐                 ┌───────────────────────────┐
+  │ AkiSpace Main Window          │                 │  Target App  Fullscreen/  │
+  │  ├─ RdpActiveXHost            │                 │                           │
+  │  │   (MsRdpClient11 Embed)    │◄─RDP 127.0.0.1 ►│  Independent Desktop      │
+  │  ├─ RawInputMonitor (STA)     │                 │                           │
+  │  │   └─ WM_INPUT Relative     │                 │  Mouse Replay (SendInput) │
+  │  └─ MouseForwarder            │                 │  (--agent)                │
+  │      └─ Accumulate+10ms Batch │ ──Named Pipe──► │                           │
+  │      └─ ClipCursor+Hide       │                 │                           │
+  │      └─ Alt Release           │                 │                           │
+  └───────────────────────────────┘                 └───────────────────────────┘
 ```
 
 | Component | File | Responsibility |
