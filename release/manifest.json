@@ -1,21 +1,21 @@
-﻿{
+{
     "product":  "AkiSpace",
     "version":  "0.9.0",
-    "commit":  "53529758160fcd91482f65632409648873b5a92c",
-    "dirty":  true,
+    "commit":  "72c432799a7b461c3f4557dd2d8e5324b1c96297",
+    "dirty":  false,
     "sdk":  "10.0.403",
     "targetFramework":  "net10.0-windows",
     "rid":  "win-x64",
-    "generatedAtUtc":  "2026-11-28T09:12:45.0964687Z",
+    "generatedAtUtc":  "2026-12-19T09:00:34.6403596Z",
     "assets":  [
                    {
                        "file":  "AkiSpace-v0.9.0-win-x64-single-file.zip",
-                       "sha256":  "dc881427a44d095ca5100e4a6c7795c2af3265a793bbd76509a5c359798c7933",
+                       "sha256":  "a4a9bd6bd15585fad77c022cf57f34d59fa64b08956e0281d1223c5abff32177",
                        "runtime":  "framework-dependent-single-file"
                    },
                    {
                        "file":  "AkiSpace-v0.9.0-win-x64-with-deps.zip",
-                       "sha256":  "d2e72984a5dfe65c693d1390c81724cb4b8a5007834bdf94696263052ddf189e",
+                       "sha256":  "2413215bb95827de6e3c57c937643c5f2d1a41c2d4594ef10c2a89a771c0dc82",
                        "runtime":  "self-contained"
                    }
                ]

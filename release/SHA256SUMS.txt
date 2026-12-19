@@ -1,2 +1,2 @@
-dc881427a44d095ca5100e4a6c7795c2af3265a793bbd76509a5c359798c7933  AkiSpace-v0.9.0-win-x64-single-file.zip
-d2e72984a5dfe65c693d1390c81724cb4b8a5007834bdf94696263052ddf189e  AkiSpace-v0.9.0-win-x64-with-deps.zip
+a4a9bd6bd15585fad77c022cf57f34d59fa64b08956e0281d1223c5abff32177  AkiSpace-v0.9.0-win-x64-single-file.zip
+2413215bb95827de6e3c57c937643c5f2d1a41c2d4594ef10c2a89a771c0dc82  AkiSpace-v0.9.0-win-x64-with-deps.zip
