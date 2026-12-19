@@ -50,6 +50,11 @@ packages/
 # Publish outputs
 publish/
 
+# Generated release candidates (reproduce with scripts/Package.ps1)
+release/*
+!release/SHA256SUMS.txt
+!release/manifest.json
+
 # Tooling/session state
 .omo/
 .codegraph/

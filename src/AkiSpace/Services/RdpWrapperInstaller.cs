@@ -76,11 +76,11 @@ public sealed class RdpWrapperInstaller
     }
 
     /// <summary>
-    /// Returns a locally-cached, hash-verified wrapper executable. Reuses a previous
-    /// download when its hash still matches; re-downloads otherwise. Throws on any
-    /// failure (network/hash) — the caller surfaces the message.
+    /// Returns a locally-cached, hash-verified wrapper executable whose read handle
+    /// stays open (denying write/delete sharing) through elevation. The caller must
+    /// dispose it after the elevated process has been created.
     /// </summary>
-    public async Task<string> DownloadVerifiedAsync(CancellationToken ct = default)
+    public async Task<VerifiedInstaller> DownloadVerifiedAsync(CancellationToken ct = default)
     {
         var dir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -88,44 +88,70 @@ public sealed class RdpWrapperInstaller
         Directory.CreateDirectory(dir);
         var path = Path.Combine(dir, DownloadedFileName);
 
-        if (File.Exists(path) && await HashMatchesAsync(path, ct).ConfigureAwait(false))
+        if (File.Exists(path))
         {
-            _logger.LogInformation("Reusing cached rdpWrapper {Version} at {Path}", PinnedVersion, path);
-            return path;
+            var cached = OpenVerified(path, PinnedSha256);
+            if (cached is not null)
+            {
+                _logger.LogInformation("Reusing cached rdpWrapper {Version} at {Path}", PinnedVersion, path);
+                return cached;
+            }
         }
 
-        _logger.LogInformation("Downloading rdpWrapper {Version} from {Url}", PinnedVersion, DownloadUrl);
-        using (var response = await _httpClient.GetAsync(DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct)
-                   .ConfigureAwait(false))
-        {
-            response.EnsureSuccessStatusCode();
-            await using var source = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            await using var target = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
-            await source.CopyToAsync(target, ct).ConfigureAwait(false);
-        }
-
-        if (!await HashMatchesAsync(path, ct).ConfigureAwait(false))
-        {
-            try { File.Delete(path); } catch { /* best-effort */ }
-            throw new InvalidOperationException("Downloaded rdpWrapper failed SHA-256 verification — aborted, nothing was executed");
-        }
-        _logger.LogInformation("rdpWrapper downloaded and verified ({Path})", path);
-        return path;
-    }
-
-    private static async Task<bool> HashMatchesAsync(string path, CancellationToken ct)
-    {
+        var partial = path + ".partial";
         try
         {
-            await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            using var sha = SHA256.Create();
-            var hash = await sha.ComputeHashAsync(fs, ct).ConfigureAwait(false);
-            var hex = Convert.ToHexString(hash);
-            return hex.Equals(PinnedSha256, StringComparison.OrdinalIgnoreCase);
+            _logger.LogInformation("Downloading rdpWrapper {Version} from {Url}", PinnedVersion, DownloadUrl);
+            using (var response = await _httpClient.GetAsync(DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct)
+                       .ConfigureAwait(false))
+            {
+                response.EnsureSuccessStatusCode();
+                await using var source = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                await using var target = new FileStream(partial, FileMode.Create, FileAccess.Write, FileShare.None);
+                await source.CopyToAsync(target, ct).ConfigureAwait(false);
+            }
+
+            File.Move(partial, path, overwrite: true);
+            var verified = OpenVerified(path, PinnedSha256);
+            if (verified is null)
+            {
+                try { File.Delete(path); } catch { /* best-effort */ }
+                throw new InvalidOperationException("Downloaded rdpWrapper failed SHA-256 verification — aborted, nothing was executed");
+            }
+            _logger.LogInformation("rdpWrapper downloaded and verified ({Path})", path);
+            return verified;
         }
-        catch (Exception)
+        finally
         {
-            return false;
+            try { if (File.Exists(partial)) File.Delete(partial); } catch { /* best-effort */ }
+        }
+    }
+
+    /// <summary>
+    /// Opens a verified copy with a read handle that denies write/delete sharing,
+    /// then hashes THAT handle. This keeps the verified bytes from being swapped
+    /// between the check and the elevated launch. Test seam: expectedSha.
+    /// </summary>
+    internal static VerifiedInstaller? OpenVerified(string path, string expectedSha)
+    {
+        FileStream? handle = null;
+        try
+        {
+            handle = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var sha = SHA256.Create();
+            var hash = Convert.ToHexString(sha.ComputeHash(handle));
+            if (!hash.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
+            {
+                handle.Dispose();
+                return null;
+            }
+            handle.Position = 0;
+            return new VerifiedInstaller(path, handle, expectedSha);
+        }
+        catch
+        {
+            handle?.Dispose();
+            return null;
         }
     }
 
@@ -147,5 +173,51 @@ public sealed class RdpWrapperInstaller
         psi.ArgumentList.Add("-install");
         psi.ArgumentList.Add("-offline");
         return psi;
+    }
+}
+
+/// <summary>
+/// Verified installer bytes held open with write/delete sharing denied. Keeping
+/// the handle across the elevated launch prevents a same-user process from
+/// swapping the file between the hash check and execution. The residual window is
+/// the elevated process's own open — VM acceptance covers the handoff.
+/// </summary>
+public sealed class VerifiedInstaller : IDisposable
+{
+    private readonly FileStream _handle;
+    private readonly string _expectedSha256;
+    private int _disposed;
+
+    internal VerifiedInstaller(string path, FileStream handle, string expectedSha256)
+    {
+        Path = path;
+        _handle = handle;
+        _expectedSha256 = expectedSha256;
+    }
+
+    public string Path { get; }
+
+    /// <summary>Re-hashes the held bytes; false if they were changed/truncated.</summary>
+    public bool StillValid()
+    {
+        if (Volatile.Read(ref _disposed) != 0) return false;
+        try
+        {
+            _handle.Position = 0;
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            var hash = Convert.ToHexString(sha.ComputeHash(_handle));
+            _handle.Position = 0;
+            return hash.Equals(_expectedSha256, StringComparison.OrdinalIgnoreCase);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        _handle.Dispose();
     }
 }

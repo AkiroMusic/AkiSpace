@@ -44,31 +44,33 @@ public sealed class EnvironmentVerifier
 
     // ---- Registry paths (now in Common/RegistryKeys.cs) ----
 
-    private const string TerminalServerKey = RegistryKeys.TerminalServer;
-    private const string RdpTcpKey = RegistryKeys.RdpTcp;
+    internal const string TerminalServerKey = RegistryKeys.TerminalServer;
+    internal const string RdpTcpKey = RegistryKeys.RdpTcp;
     private const string TermServiceParamsKey = RegistryKeys.TermServiceParameters;
 
     // ---- Checks ----
 
-    public List<EnvCheckResult> RunAllChecks()
+    public List<EnvCheckResult> RunAllChecks(CancellationToken ct = default)
     {
-        return new List<EnvCheckResult>
+        var results = new List<EnvCheckResult>();
+        void Add(Func<EnvCheckResult> check)
         {
-            CheckWindowsEdition(),
-            CheckRdpEnabled(),
-            CheckMultiSession(),
-            CheckRdpWrapper(),
-            CheckStartRcm(),
-            CheckTermServiceRunning(),
-            CheckFirewallLoopbackRule(),
-            CheckChildSessions(),
-            // Probe the listener synchronously; the caller can avoid the
-            // UI freeze by using RunAllChecksAsync which moves this one
-            // call onto a worker thread.
-            CheckRdpListener(),
-            CheckTermsrvVersion(),
-            CheckRdpWrapperHook(),
-        };
+            ct.ThrowIfCancellationRequested();
+            results.Add(check());
+        }
+
+        Add(CheckWindowsEdition);
+        Add(CheckRdpEnabled);
+        Add(CheckMultiSession);
+        Add(CheckRdpWrapper);
+        Add(CheckStartRcm);
+        Add(CheckTermServiceRunning);
+        Add(CheckFirewallLoopbackRule);
+        Add(CheckChildSessions);
+        Add(CheckRdpListener);
+        Add(CheckTermsrvVersion);
+        Add(CheckRdpWrapperHook);
+        return results;
     }
 
     /// <summary>
@@ -80,7 +82,7 @@ public sealed class EnvironmentVerifier
     /// </summary>
     public async Task<List<EnvCheckResult>> RunAllChecksAsync(CancellationToken ct = default)
     {
-        return await Task.Run(() => RunAllChecks(), ct).ConfigureAwait(false);
+        return await Task.Run(() => RunAllChecks(ct), ct).ConfigureAwait(false);
     }
 
     // Listener probe is delegated to ChildSessionManager.
@@ -151,18 +153,21 @@ public sealed class EnvironmentVerifier
 
     public EnvCheckResult CheckFirewallLoopbackRule()
     {
-        // The one-click fix installs a SINGLE inbound block rule ("AkiSpace RDP Loopback")
-        // on the RDP port (remoteip=any). Windows Firewall never inspects loopback traffic,
-        // so this blocks every real remote client while loopback RDP keeps working — enforcing
-        // "loopback only" without needing a (no-op) allow=127.0.0.1 rule. It also deletes the
-        // built-in public allow rule so it can't shadow the intent.
-        var ruleState = GetFirewallLoopbackRuleState(_sessionManager.GetConfiguredRdpPort(), "AkiSpace RDP Loopback");
-        var publicRuleFound = FirewallRuleExists("Remote Desktop - User Mode (TCP-In)");
-        var blockOk = ruleState == FirewallRuleState.Correct;
-        var allOk = blockOk && !publicRuleFound;
+        // The one-click fix installs two APP-OWNED inbound block rules (TCP + UDP)
+        // on the RDP port with remoteip=any. Windows Firewall never inspects
+        // loopback traffic, so loopback RDP keeps working while real remote clients
+        // are blocked. The app does not delete or depend on Windows' built-in rules:
+        // those names are localized and block rules already take precedence.
+        var port = _sessionManager.GetConfiguredRdpPort();
+        var tcp = GetFirewallRuleState("AkiSpace RDP Loopback", port, FirewallConstants.ProtocolTcp);
+        var udp = GetFirewallRuleState("AkiSpace RDP Loopback (UDP)", port, FirewallConstants.ProtocolUdp);
+        var profilesEnabled = AreAllFirewallProfilesEnabled();
+        var allOk = tcp == FirewallRuleState.Correct
+                    && udp == FirewallRuleState.Correct
+                    && profilesEnabled == true;
         var detail = allOk
             ? Loc.T("Chk_FirewallOk")
-            : Loc.F("Chk_FirewallBad", ruleState.ToString(), publicRuleFound);
+            : Loc.F("Chk_FirewallBad", $"{tcp}/{udp}", profilesEnabled?.ToString() ?? "unknown");
         return new("FirewallLoopback", Loc.T("Chk_Firewall"), allOk, detail);
     }
 
@@ -191,24 +196,25 @@ public sealed class EnvironmentVerifier
 
     // ---- Fixes ----
 
-    /// <summary>Applies the registry settings + firewall rule. Requires admin.</summary>
+    /// <summary>Applies the environment repair in dependency order. Requires admin.</summary>
     public List<EnvCheckResult> ApplyAllFixes(bool alsoDisableRdpWrapper = false)
     {
-        var results = new List<EnvCheckResult>();
-
-        // Disable RDP Wrapper hook (TermWrap.dll) ONLY when the user is opting
-        // into child-session mode (where the native termsrv.dll must be active)
-        // or has explicitly ticked the override. This avoids breaking the
-        // Home-edition standard-RDP case where the TermWrap hook IS the
-        // multi-session unlock (mutually exclusive with child sessions, per
-        // BetterGI's docs).
+        // Disable the Wrapper hook ONLY for child-session mode or an explicit
+        // override; standard-RDP-on-Home users need TermWrap to stay installed.
         var shouldDisableWrapper = alsoDisableRdpWrapper
             || _settingsService.Current.ConnectionMode == ConnectionMode.ChildSession;
+
+        var outcome = new SystemFixPlan(new SystemConfigurationAdapter(this))
+            .Execute(_sessionManager.GetConfiguredRdpPort(), shouldDisableWrapper);
+
+        var results = new List<EnvCheckResult>();
+
         if (shouldDisableWrapper)
         {
-            var disableWrapOk = DisableRdpWrapperHook();
-            results.Add(new("FixDisableWrapper", Loc.T("Fx_DisableWrapper"), disableWrapOk,
-                disableWrapOk ? "TermService ServiceDll -> %SystemRoot%\\System32\\termsrv.dll" : Loc.T("Fx_DisableWrapperFail")));
+            results.Add(new("FixDisableWrapper", Loc.T("Fx_DisableWrapper"), outcome.WrapperOk,
+                outcome.WrapperOk
+                    ? "TermService ServiceDll -> %SystemRoot%\\System32\\termsrv.dll"
+                    : Loc.T("Fx_DisableWrapperFail")));
         }
         else
         {
@@ -216,45 +222,59 @@ public sealed class EnvironmentVerifier
                 Loc.T("Fx_KeepWrapperDetail")));
         }
 
-        // fDenyTSConnections = 0 (enable RDP)
-        SetDword(TerminalServerKey, RegistryKeys.FDenyTSConnections, 0);
+        results.Add(new("FixFirewall", Loc.T("Fx_Firewall"), outcome.FirewallOk,
+            outcome.FirewallOk ? Loc.T("Fx_FirewallOk") : Loc.T("Fx_FirewallFail")));
+
+        // Exposure gate: never enable/restart the listener when the app-owned
+        // protection could not be established and verified.
+        if (!outcome.FirewallOk)
+        {
+            results.Add(new("FixRestartTermService", Loc.T("Fx_RestartTermService"), false,
+                Loc.T("Fx_SkippedFirewall")));
+            results.Add(new("FixEnableChildSessions", Loc.T("Fx_EnableChildSessions"), false,
+                Loc.T("Fx_SkippedFirewall")));
+            results.Add(CheckRdpWrapperHook());
+            return results;
+        }
+
+        // Read-back checks reflect the real machine state after the verified writes.
         results.Add(CheckRdpEnabled());
-
-        // fSingleSessionPerUser = 0 (multi-session)
-        SetDword(TerminalServerKey, RegistryKeys.FSingleSessionPerUser, 0);
         results.Add(CheckMultiSession());
-
-        // StartRCM = 1 (Home edition fix)
-        SetDword(RdpTcpKey, RegistryKeys.StartRCM, 1);
         results.Add(CheckStartRcm());
 
-        // Security hardening: TLS + high encryption
-        SetDword(RdpTcpKey, RegistryKeys.SecurityLayer, 2);      // SSL/TLS
-        SetDword(RdpTcpKey, RegistryKeys.MinEncryptionLevel, 3); // High
-        SetDword(RdpTcpKey, RegistryKeys.UserAuthentication, 1); // NLA
-        results.Add(new("FixSecurity", Loc.T("Fx_Security"), true, "SecurityLayer=2, MinEncryptionLevel=3, UserAuthentication=1"));
+        results.Add(new("FixSecurity", Loc.T("Fx_Security"), outcome.RegistryOk,
+            outcome.RegistryOk
+                ? "SecurityLayer=2, MinEncryptionLevel=3, UserAuthentication=1 (verified)"
+                : Loc.T("Fx_RegistryFail")));
 
-        // Firewall loopback rule
-        var ruleOk = EnsureFirewallLoopbackRule();
-        results.Add(new("FixFirewall", Loc.T("Fx_Firewall"), ruleOk,
-            ruleOk ? Loc.T("Fx_FirewallOk") : Loc.T("Fx_FirewallFail")));
+        results.Add(new("FixRestartTermService", Loc.T("Fx_RestartTermService"), outcome.RestartOk,
+            outcome.RestartOk
+                ? Loc.T("Fx_RestartOk")
+                : outcome.RestartAttempted ? Loc.T("Fx_RestartFail") : Loc.T("Fx_SkippedRestart")));
 
-        // Restart TermService so the new ServiceDll (termsrv.dll instead of TermWrap.dll)
-        // is loaded and the child-session broker is reset.
-        var restartOk = RestartTermService();
-        results.Add(new("FixRestartTermService", Loc.T("Fx_RestartTermService"), restartOk,
-            restartOk ? Loc.T("Fx_RestartOk") : Loc.T("Fx_RestartFail")));
+        results.Add(new("FixEnableChildSessions", Loc.T("Fx_EnableChildSessions"), outcome.ChildSessionsOk,
+            outcome.ChildSessionsOk
+                ? Loc.T("Fx_EnableChildOk")
+                : outcome.ChildSessionsAttempted ? Loc.T("Fx_EnableChildFail") : Loc.T("Fx_SkippedChild")));
 
-        // Enable child sessions (must be called after TermService is back up with
-        // the un-hooked termsrv.dll).
-        var childOk = _sessionManager.EnableChildSessions();
-        results.Add(new("FixEnableChildSessions", Loc.T("Fx_EnableChildSessions"), childOk,
-            childOk ? Loc.T("Fx_EnableChildOk") : Loc.T("Fx_EnableChildFail")));
-
-        // Re-check the RDP Wrapper hook so the user sees confirmation.
         results.Add(CheckRdpWrapperHook());
-
         return results;
+    }
+
+    /// <summary>Adapter that keeps host side effects behind the testable plan boundary.</summary>
+    private sealed class SystemConfigurationAdapter : ISystemConfiguration
+    {
+        private readonly EnvironmentVerifier _owner;
+        public SystemConfigurationAdapter(EnvironmentVerifier owner) => _owner = owner;
+
+        public bool EnsureFirewall(int port) => _owner.EnsureFirewallLoopbackRule();
+        public bool TryReadDword(string keyPath, string name, out int? value) =>
+            EnvironmentVerifier.TryReadDword(keyPath, name, out value);
+        public bool SetDword(string keyPath, string name, int value) =>
+            EnvironmentVerifier.SetDword(keyPath, name, value);
+        public bool DisableRdpWrapperHook() => _owner.DisableRdpWrapperHook();
+        public bool RestartTermService() => _owner.RestartTermService();
+        public bool EnableChildSessions() => _owner._sessionManager.EnableChildSessions();
     }
 
     /// <summary>
@@ -394,69 +414,41 @@ public sealed class EnvironmentVerifier
         }
     }
 
-    private static void SetDword(string keyPath, string name, int value)
+    private static bool SetDword(string keyPath, string name, int value)
     {
         try
         {
             using var key = Registry.LocalMachine.CreateSubKey(keyPath);
             key.SetValue(name, value, RegistryValueKind.DWord);
+            return true;
         }
         catch (Exception ex)
         {
             LogWarning(ex, $"SetDword {keyPath}\\{name} failed");
-        }
-    }
-
-    private static bool FirewallRuleExists(string ruleName = "AkiSpace RDP Loopback")
-    {
-        try
-        {
-            var psi = new ProcessStartInfo("netsh", $"advfirewall firewall show rule name=\"{ruleName}\"")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            using var p = Process.Start(psi);
-            if (p == null) return false;
-            // Drain BOTH streams concurrently to avoid a pipe-full deadlock: netsh can
-            // write heavily to stderr, and a synchronous ReadToEnd on one stream while
-            // the other fills would hang the process before WaitForExit returns.
-            var outTask = p.StandardOutput.ReadToEndAsync();
-            var errTask = p.StandardError.ReadToEndAsync();
-            if (!p.WaitForExit(5000))
-            {
-                try { p.Kill(entireProcessTree: true); } catch { }
-                return false;
-            }
-            // Parameterless WaitForExit flushes any pending async output before we read.
-            p.WaitForExit();
-            _ = errTask.GetAwaiter().GetResult();
-            var output = outTask.GetAwaiter().GetResult();
-            return output.Contains(ruleName, StringComparison.OrdinalIgnoreCase);
-        }
-        catch (Exception ex)
-        {
-            LogWarning(ex, $"FirewallRuleExists('{ruleName}') failed");
             return false;
         }
     }
 
-    /// <summary>Attribute-level verdict for the loopback block rule.</summary>
-    internal enum FirewallRuleState { Missing, Correct, Incorrect, Unknown }
+    private static bool TryReadDword(string keyPath, string name, out int? value)
+    {
+        value = ReadDword(keyPath, name);
+        return value.HasValue;
+    }
 
-    /// <summary>FWP_E_NOT_FOUND — the HRESULT that reliably means "no such rule".</summary>
-    internal const int FwpENotFound = unchecked((int)0x8032000F);
+    /// <summary>Attribute-level verdict for the loopback block rule.</summary>
 
     /// <summary>
-    /// Classifies a COM failure while LOOKING UP the rule: only the documented
-    /// not-found HRESULT means Missing. Every other COM failure (access denied,
-    /// RPC down, unexpected shape) is Unknown — treating those as Missing would
-    /// let the repair path delete a rule it could not even see.
+    /// Classifies a failure while LOOKING UP the rule. Only the documented
+    /// not-found failure (HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), usually mapped
+    /// by .NET to FileNotFoundException) means Missing. Every other failure leaves
+    /// the rule unreadable and fails closed.
     /// </summary>
-    internal static FirewallRuleState ClassifyRuleLookupFailure(System.Runtime.InteropServices.COMException ex) =>
-        ex.HResult == FwpENotFound ? FirewallRuleState.Missing : FirewallRuleState.Unknown;
+    internal static FirewallRuleState ClassifyRuleLookupFailure(Exception ex) =>
+        FirewallPolicy.ClassifyLookupFailure(ex);
+
+    /// <summary>Compatibility wrapper; the exact-scope rule lives in FirewallPolicy.</summary>
+    internal static bool LocalPortsExactly(string? ports, int port) =>
+        FirewallPolicy.PortsExactly(ports, port);
 
     /// <summary>
     /// Exact single-port match: AkiSpace blocks ONLY the configured RDP port, so a
@@ -465,106 +457,129 @@ public sealed class EnvironmentVerifier
     /// traffic beyond the design intent — such a rule under our name is not the
     /// rule we install and must be recreated.
     /// </summary>
-    internal static bool LocalPortsExactly(string? ports, int port)
-    {
-        if (string.IsNullOrWhiteSpace(ports)) return false;
-        var tokens = ports.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (tokens.Length == 0) return false;
-        foreach (var raw in tokens)
-        {
-            if (!int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value)
-                || value != port)
-                return false;
-        }
-        return true;
-    }
-
-    /// <summary>
-    /// True when the rule's RemoteAddresses scope is unrestricted ("*"). A block
-    /// rule narrowed to specific addresses stops blocking everything else, so
-    /// only "*" preserves the loopback-only boundary.
-    /// </summary>
     internal static bool RemoteAddressesAreAny(string? remoteAddresses) =>
-        !string.IsNullOrWhiteSpace(remoteAddresses) && remoteAddresses.Trim() == "*";
+        FirewallPolicy.IsWildcard(remoteAddresses);
 
-    /// <summary>NET_FW_PROFILE2_ALL — the rule applies to every network profile.</summary>
-    internal const int NetFwProfile2All = unchecked((int)0x7FFFFFFF);
+    /// <summary>NET_FW_PROFILE2_ALL — kept for tests that pin the SDK value.</summary>
+    internal const int NetFwProfile2All = FirewallConstants.NetFwProfile2All;
 
     /// <summary>
-    /// Reads the rule via the Windows Firewall COM API (NetFwPolicy2) and validates
-    /// every attribute that enforces the security boundary: Enabled, Inbound, Block,
-    /// TCP, the configured port (EXACT single-port scope), RemoteAddresses = any,
-    /// and Profiles = all. Name-only checks cannot see an action flipped to Allow,
-    /// a port narrowed to "13389", or a profile restriction that gaps the protection.
-    ///
-    /// Failure classification is deliberate: a lookup that provably finds no rule is
-    /// Missing; ANY other failure (COM unavailable, access denied, RPC error, or an
-    /// attribute read blowing up on an existing rule) is Unknown — callers must
-    /// treat Unknown as a FAILURE (fail closed), never bless it or repair blindly.
+    /// Reads one named rule into a complete attribute snapshot. Lookup failures are
+    /// classified separately from attribute-read failures so a COM hiccup on an
+    /// existing rule can never be mistaken for "missing" and trigger a repair.
     /// </summary>
-    internal static FirewallRuleState GetFirewallLoopbackRuleState(int port, string ruleName)
+    internal static bool TryReadRuleSnapshot(
+        string ruleName,
+        out FirewallRuleSnapshot? snapshot,
+        out FirewallRuleState state)
     {
+        snapshot = null;
+        state = FirewallRuleState.Unknown;
         object? policyObj = null;
         object? rulesObj = null;
         object? ruleObj = null;
         try
         {
             var policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2", throwOnError: false);
-            if (policyType is null) return FirewallRuleState.Unknown;
+            if (policyType is null) return false;
             policyObj = Activator.CreateInstance(policyType)!;
             dynamic policy = policyObj;
             dynamic rules = policy.Rules;
             rulesObj = rules;
+
             try
             {
                 ruleObj = rules.Item(ruleName);
             }
-            catch (System.Runtime.InteropServices.COMException ex)
+            catch (Exception ex)
             {
-                return ClassifyRuleLookupFailure(ex);
-            }
-            catch (Exception)
-            {
-                return FirewallRuleState.Unknown;
+                // ONLY this stage may decide Missing.
+                state = FirewallPolicy.ClassifyLookupFailure(ex);
+                return false;
             }
 
             try
             {
                 dynamic rule = ruleObj!;
-                var localPorts = Convert.ToString(rule.LocalPorts, CultureInfo.InvariantCulture);
-                var remoteAddresses = Convert.ToString(rule.RemoteAddresses, CultureInfo.InvariantCulture);
-                var profiles = Convert.ToInt32(rule.Profiles, CultureInfo.InvariantCulture);
-                var ok = Convert.ToBoolean(rule.Enabled, CultureInfo.InvariantCulture)
-                         && rule.Action == 1  // NET_FW_ACTION_BLOCK
-                         && rule.Direction == 1 // NET_FW_DIRECTION_IN
-                         && rule.Protocol == 6  // TCP
-                         && LocalPortsExactly(localPorts, port)
-                         && RemoteAddressesAreAny(remoteAddresses)
-                         && profiles == NetFwProfile2All;
-                return ok ? FirewallRuleState.Correct : FirewallRuleState.Incorrect;
+                snapshot = new FirewallRuleSnapshot(
+                    Enabled: Convert.ToBoolean(rule.Enabled, CultureInfo.InvariantCulture),
+                    Action: Convert.ToInt32(rule.Action, CultureInfo.InvariantCulture),
+                    Direction: Convert.ToInt32(rule.Direction, CultureInfo.InvariantCulture),
+                    Protocol: Convert.ToInt32(rule.Protocol, CultureInfo.InvariantCulture),
+                    LocalPorts: Convert.ToString(rule.LocalPorts, CultureInfo.InvariantCulture),
+                    RemotePorts: Convert.ToString(rule.RemotePorts, CultureInfo.InvariantCulture),
+                    RemoteAddresses: Convert.ToString(rule.RemoteAddresses, CultureInfo.InvariantCulture),
+                    LocalAddresses: Convert.ToString(rule.LocalAddresses, CultureInfo.InvariantCulture),
+                    Profiles: Convert.ToInt32(rule.Profiles, CultureInfo.InvariantCulture),
+                    ApplicationName: Convert.ToString(rule.ApplicationName, CultureInfo.InvariantCulture),
+                    ServiceName: Convert.ToString(rule.ServiceName, CultureInfo.InvariantCulture),
+                    InterfaceTypes: Convert.ToString(rule.InterfaceTypes, CultureInfo.InvariantCulture),
+                    Interfaces: Convert.ToString(rule.Interfaces, CultureInfo.InvariantCulture));
+                state = FirewallRuleState.Incorrect; // caller evaluates the attributes
+                return true;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                // The rule EXISTS but its attributes could not be read (COM/RPC/ACL
-                // hiccup). Never classify as Missing — the repair path would delete
-                // a rule it could not see. Fail closed instead.
-                return FirewallRuleState.Unknown;
+                // The rule exists but could not be read (RPC/ACL/COM). Never Missing:
+                // the repair path would delete a rule it could not see.
+                LogWarning(ex, $"Firewall rule '{ruleName}' exists but its attributes could not be read");
+                state = FirewallRuleState.Unknown;
+                return false;
             }
         }
-        catch (System.Runtime.InteropServices.COMException ex)
+        catch (Exception ex)
         {
-            // The Rules collection / policy object itself failed before any lookup.
-            return ex.HResult == FwpENotFound ? FirewallRuleState.Missing : FirewallRuleState.Unknown;
-        }
-        catch (Exception)
-        {
-            // COM unavailable / unexpected shape — the rule cannot be verified.
-            return FirewallRuleState.Unknown;
+            // Activation/enumeration failed BEFORE a lookup: not a not-found verdict.
+            LogWarning(ex, "Firewall COM API unavailable while reading rule state");
+            state = FirewallRuleState.Unknown;
+            return false;
         }
         finally
         {
             ReleaseComObject(ruleObj);
             ReleaseComObject(rulesObj);
+            ReleaseComObject(policyObj);
+        }
+    }
+
+    /// <summary>Attribute verdict for one app-owned rule/protocol.</summary>
+    internal static FirewallRuleState GetFirewallRuleState(string ruleName, int port, int protocol) =>
+        TryReadRuleSnapshot(ruleName, out var snapshot, out var state)
+            ? FirewallPolicy.Evaluate(snapshot!, port, protocol)
+            : state;
+
+    /// <summary>
+    /// A rule only protects anything while Windows Firewall is enabled for every
+    /// profile. null means the API could not answer (fail closed).
+    /// </summary>
+    internal static bool? AreAllFirewallProfilesEnabled()
+    {
+        object? policyObj = null;
+        try
+        {
+            var policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2", throwOnError: false);
+            if (policyType is null) return null;
+            policyObj = Activator.CreateInstance(policyType)!;
+            dynamic policy = policyObj;
+            foreach (var profile in new[]
+                     {
+                         FirewallConstants.ProfileDomain,
+                         FirewallConstants.ProfilePrivate,
+                         FirewallConstants.ProfilePublic,
+                     })
+            {
+                if (!Convert.ToBoolean(policy.FirewallEnabled[profile], CultureInfo.InvariantCulture))
+                    return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            LogWarning(ex, "Could not read effective firewall profile state");
+            return null;
+        }
+        finally
+        {
             ReleaseComObject(policyObj);
         }
     }
@@ -582,57 +597,71 @@ public sealed class EnvironmentVerifier
         try
         {
             var port = _sessionManager.GetConfiguredRdpPort();
+            const string tcpName = "AkiSpace RDP Loopback";
+            const string udpName = "AkiSpace RDP Loopback (UDP)";
 
-            // Four states, four behaviors (Correct/Incorrect/Unknown/Missing):
-            // - Correct: nothing to do. Missing: create below. Incorrect: delete and
-            //   recreate. Unknown: the live rule CANNOT be read (COM unavailable) —
-            //   deleting by name would blindly remove a possibly-correct rule and
-            //   adding a duplicate would leave two same-name rules, so repair must
-            //   fail closed rather than claim a fix it cannot verify.
-            var state = GetFirewallLoopbackRuleState(port, "AkiSpace RDP Loopback");
-            switch (state)
+            // A rule protects nothing while Windows Firewall is disabled for a
+            // profile. Probe that first; unknown means fail closed.
+            var profilesEnabled = AreAllFirewallProfilesEnabled();
+            if (profilesEnabled != true)
             {
-                case FirewallRuleState.Correct:
-                    return true;
-                case FirewallRuleState.Incorrect:
-                    // Same name but wrong attributes (action flipped, port narrowed,
-                    // disabled, remoteip restricted, profile-limited...) — a name-only
-                    // check would bless it. Replace it.
-                    LogWarning("Firewall rule 'AkiSpace RDP Loopback' exists with wrong attributes; replacing it");
-                    if (!RunNetsh("advfirewall firewall delete rule name=\"AkiSpace RDP Loopback\"", 10000))
-                        return false;
-                    break;
-                case FirewallRuleState.Unknown:
-                    LogWarning("Firewall rule 'AkiSpace RDP Loopback' state unreadable (COM API unavailable); cannot verify or repair");
-                    return false;
-                case FirewallRuleState.Missing:
-                    break;
+                LogWarning(profilesEnabled is null
+                    ? "Firewall profile state unreadable; cannot verify the protection"
+                    : "Windows Firewall is disabled for at least one profile; the block rule cannot protect the port");
+                return false;
             }
 
-            // Windows Firewall never inspects loopback (127.0.0.1/::1) traffic — it is
-            // permitted at a higher WFP sub-layer. So an `allow remoteip=127.0.0.1` rule
-            // is a no-op. The correct way to enforce "loopback only" is a single inbound
-            // block rule on the RDP port with remoteip=any: it stops every real remote
-            // client, while loopback keeps working untouched. Block rules also take
-            // precedence over allow rules, so this reliably closes the port remotely.
-            //
-            // First drop the built-in public allow so it can't shadow our intent.
-            if (RunNetsh("advfirewall firewall delete rule name=\"Remote Desktop - User Mode (TCP-In)\"", 10000))
-                _logger.LogInformation("Deleted default 'Remote Desktop - User Mode (TCP-In)' rule");
-            else
-                _logger.LogWarning("Failed to delete 'Remote Desktop - User Mode (TCP-In)' (may not exist; idempotent)");
+            var tcp = GetFirewallRuleState(tcpName, port, FirewallConstants.ProtocolTcp);
+            var udp = GetFirewallRuleState(udpName, port, FirewallConstants.ProtocolUdp);
 
-            // The single AkiSpace rule: block all non-loopback inbound TCP to the RDP port.
-            if (!RunNetsh(BuildFirewallAddRule("AkiSpace RDP Loopback", "block", port, "any"), 15000))
+            // Unknown: the live rule cannot be read. Deleting by name would blindly
+            // remove a possibly-correct rule and adding a duplicate would leave two
+            // same-name rules, so repair fails closed.
+            if (tcp == FirewallRuleState.Unknown || udp == FirewallRuleState.Unknown)
+            {
+                LogWarning("Firewall rule state unreadable (COM API unavailable); cannot verify or repair");
                 return false;
+            }
+
+            if (tcp == FirewallRuleState.Correct && udp == FirewallRuleState.Correct)
+                return true;
+
+            // Replace BOTH app-owned names when either has wrong attributes, so the
+            // pair always describes one coherent policy. Only app-owned rules are
+            // touched; Windows' localized built-in rules are neither inspected nor
+            // deleted (block rules already take precedence).
+            if (tcp == FirewallRuleState.Incorrect || udp == FirewallRuleState.Incorrect)
+            {
+                LogWarning("Firewall rules exist with wrong attributes; replacing the app-owned pair");
+                RunNetsh($"advfirewall firewall delete rule name=\"{tcpName}\"", 10000);
+                RunNetsh($"advfirewall firewall delete rule name=\"{udpName}\"", 10000);
+                tcp = FirewallRuleState.Missing;
+                udp = FirewallRuleState.Missing;
+            }
+
+            if (tcp != FirewallRuleState.Correct
+                && !RunNetsh(FirewallPolicy.BuildAddRule(tcpName, port, "TCP"), 15000))
+            {
+                return false;
+            }
+            if (udp != FirewallRuleState.Correct
+                && !RunNetsh(FirewallPolicy.BuildAddRule(udpName, port, "UDP"), 15000))
+            {
+                return false;
+            }
 
             // Post-fix verification is attribute-level: a rule that merely EXISTS
-            // (netsh rules are not name-unique) proves nothing. Unknown here means
-            // the API that just installed the rule could not read it back — report
-            // failure instead of a fix we could not confirm.
-            var finalState = GetFirewallLoopbackRuleState(port, "AkiSpace RDP Loopback");
-            if (finalState == FirewallRuleState.Correct) return true;
-            LogWarning($"Firewall fix ran but post-fix verification says {finalState}; not reporting success");
+            // (netsh names are not unique) proves nothing.
+            var finalTcp = GetFirewallRuleState(tcpName, port, FirewallConstants.ProtocolTcp);
+            var finalUdp = GetFirewallRuleState(udpName, port, FirewallConstants.ProtocolUdp);
+            if (AreAllFirewallProfilesEnabled() == true
+                && finalTcp == FirewallRuleState.Correct
+                && finalUdp == FirewallRuleState.Correct)
+            {
+                return true;
+            }
+
+            LogWarning($"Firewall fix ran but post-fix verification says TCP={finalTcp}, UDP={finalUdp}; not reporting success");
             return false;
         }
         catch (Exception ex)
@@ -643,8 +672,9 @@ public sealed class EnvironmentVerifier
     }
 
     /// <summary>
-    /// Builds the netsh "advfirewall firewall add rule" argument string.
-    /// Public so SelfTest can assert the rule honors the configured RDP port.
+    /// Builds the legacy TCP netsh "add rule" argument string. Public so SelfTest
+    /// can assert the rule honors the configured RDP port. The production repair
+    /// path uses <see cref="FirewallPolicy.BuildAddRule"/> for both protocols.
     /// </summary>
     public static string BuildFirewallAddRule(string name, string action, int port, string remoteIp)
     {

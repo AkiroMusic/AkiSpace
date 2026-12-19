@@ -51,6 +51,7 @@ public sealed class ConnectionController
     private readonly ChildSessionManager _sessionManager;
     private readonly EnvironmentVerifier _environmentVerifier;
     private readonly ProcessLauncher _processLauncher;
+    private readonly SessionResolver _sessionResolver;
     private readonly MouseForwarder _mouseForwarder;
     private readonly PipeServer _pipeServer;
 
@@ -80,22 +81,19 @@ public sealed class ConnectionController
     // connection failed / early return). Gates re-entrant connects and hotkey toggles.
     private bool _connecting;
 
+    // One attempt owns the UI/session until a terminal event or an explicit
+    // revoke. Every async continuation re-checks it; Disconnect/Terminate/Close
+    // revoke it before touching the host, so a late login or failure from the
+    // old attempt cannot mutate the successor's state.
+    private readonly ConnectionAttemptRegistry _attempts = new();
+    private CancellationTokenSource? _attemptCts;
+    private AgentHeartbeatPublisher? _agentHeartbeat;
+    private string? _agentDescriptorPath;
+
     // Collapse the ActiveX retry loop's repeated failure events (one per attempt,
     // ~1-2s apart) into a single dialog; distinct or later failures still notify.
     private string? _lastFailureReason;
     private long _lastFailureDialogAt;
-
-    // After an explicit Disconnect the ActiveX reports Connected=1 until its async
-    // teardown settles (~1-2 s); the 1 Hz poll would then overwrite "已断开" with
-    // "已连接" (observed flicker). While this deadline is in the future, the poll
-    // skips the connected-state assignment and the user's terminal status stands.
-    private long _disconnectPollSuppressUntil;
-
-    // MSTSC raises OnDisconnected (mapped to ConnectionFailed) for an explicit
-    // client-side Disconnect as well — without this marker, intentionally ending a
-    // session pops a "connect failed" dialog. While this deadline is in the future,
-    // failure events are logged only.
-    private long _userDisconnectAt;
 
     // A dial that neither completes nor fires OnDisconnected (observed: a wedged
     // child-session broker) would otherwise hold the UI in "connecting" forever.
@@ -144,6 +142,7 @@ public sealed class ConnectionController
         ChildSessionManager sessionManager,
         EnvironmentVerifier environmentVerifier,
         ProcessLauncher processLauncher,
+        SessionResolver sessionResolver,
         PipeServer pipeServer,
         MouseForwarder mouseForwarder,
         Action<Action> defer,
@@ -156,6 +155,7 @@ public sealed class ConnectionController
         _sessionManager = sessionManager;
         _environmentVerifier = environmentVerifier;
         _processLauncher = processLauncher;
+        _sessionResolver = sessionResolver;
         _pipeServer = pipeServer;
         _mouseForwarder = mouseForwarder;
         _defer = defer;
@@ -164,7 +164,12 @@ public sealed class ConnectionController
     }
 
     /// <summary>Mark the app as closing: stops status mutations and re-entrancy.</summary>
-    public void MarkClosing() => _closing = true;
+    public void MarkClosing()
+    {
+        _closing = true;
+        _attempts.Revoke();
+        _attemptCts?.Cancel();
+    }
 
     // ---------------------------------------------------------------- Lifecycle
 
@@ -252,6 +257,10 @@ public sealed class ConnectionController
     public void OnAppClosing(bool userInitiated)
     {
         _closing = true;
+        _attempts.Revoke();
+        _attemptCts?.Cancel();
+        _agentHeartbeat?.Dispose();
+        _agentHeartbeat = null;
         _mouseForwarder.SetGameMouseModeEnabled(false);
         TearDownRdpHost();
 
@@ -295,9 +304,14 @@ public sealed class ConnectionController
     public async Task ConnectAsync()
     {
         if (_connecting || _isConnected) return;
-        // Set BEFORE the password prompt: ShowDialog pumps the dispatcher, and with
-        // the guard still open a second Connect click (or hotkey) would stack a
-        // nested prompt and race two connect flows.
+        // One attempt owns every later continuation. Allocated before the password
+        // prompt: ShowDialog pumps the dispatcher, and a stale continuation must
+        // not be able to create a host after the dialog was dismissed.
+        var generation = _attempts.Begin();
+        _attemptCts?.Cancel();
+        _attemptCts?.Dispose();
+        var attemptCts = new CancellationTokenSource();
+        _attemptCts = attemptCts;
         _connecting = true;
         try
         {
@@ -310,6 +324,8 @@ public sealed class ConnectionController
                 && string.IsNullOrEmpty(settings.ClonePassword))
             {
                 var password = _promptForClonePassword();
+                if (!IsCurrentAttempt(generation))
+                    return;
                 if (string.IsNullOrEmpty(password))
                 {
                     ResetConnectUi("Conn_NoPassword");
@@ -321,26 +337,6 @@ public sealed class ConnectionController
 
             SetStatusText("Conn_Preparing", StatusLevel.InFlight);
 
-            if (settings.ConnectionMode != ConnectionMode.ChildSession
-                && !await _sessionManager.IsRdpListenerActiveAsync())
-            {
-                System.Windows.Forms.MessageBox.Show(
-                    Loc.T("Box_ListenerDown"),
-                    "AkiSpace", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Warning);
-                ResetConnectUi("Conn_RdpNotReady");
-                return;
-            }
-
-            TearDownRdpHost();
-            _rdpHost = new RdpActiveXHost(_loggerFactory.CreateLogger<RdpActiveXHost>());
-            _rdpHost.LoginCompleted += OnRdpLoginComplete;
-            _rdpHost.ConnectionFailed += OnRdpConnectionFailed;
-            _rdpHost.RequestedGoFullScreen += OnRdpRequestFullScreen;
-            _rdpHost.RequestedLeaveFullScreen += OnRdpRequestLeaveFullScreen;
-            RdpHostChanged?.Invoke(_rdpHost);
-
-            _rdpHost.CreateControl();
-
             // Standard-RDP mode honors the settings override (a custom listener port);
             // child-session mode ALWAYS dials the OS-configured port — the broker is
             // bound to the system's own RDP-Tcp configuration, and a stale settings
@@ -351,59 +347,58 @@ public sealed class ConnectionController
                     ? settings.RdpPort
                     : _sessionManager.GetConfiguredRdpPort();
 
+            if (settings.ConnectionMode != ConnectionMode.ChildSession
+                && !await _sessionManager.IsRdpListenerActiveAsync(attemptCts.Token, port))
+            {
+                if (!IsCurrentAttempt(generation)) return;
+                System.Windows.Forms.MessageBox.Show(
+                    Loc.T("Box_ListenerDown"),
+                    "AkiSpace", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Warning);
+                ResetConnectUi("Conn_RdpNotReady");
+                return;
+            }
+
+            // The probe can take seconds; a Disconnect/Terminate/Close during it
+            // revoked this attempt. Never create a host (or tear down a successor's)
+            // after that point.
+            if (!IsCurrentAttempt(generation)) return;
+
+            TearDownRdpHost();
+            if (!IsCurrentAttempt(generation)) return;
+
+            var host = new RdpActiveXHost(_loggerFactory.CreateLogger<RdpActiveXHost>())
+            {
+                AttemptId = generation,
+            };
+            _rdpHost = host;
+            host.LoginCompleted += OnRdpLoginComplete;
+            host.ConnectionFailed += OnRdpConnectionFailed;
+            host.RequestedGoFullScreen += OnRdpRequestFullScreen;
+            host.RequestedLeaveFullScreen += OnRdpRequestLeaveFullScreen;
+            RdpHostChanged?.Invoke(host);
+
+            host.CreateControl();
+
             SetStatusText("Conn_Connecting", StatusLevel.InFlight, $"127.0.0.1:{port}");
             // Arm the connect timeout: a wedged broker (or any dial that neither
             // completes nor fires OnDisconnected) must not hold the UI forever.
             _lastDialPort = port;
             _connectDeadline = Environment.TickCount64 + ConnectTimeoutMs;
 
-            _defer(() => _defer(() =>
-            {
-                try
-                {
-                    if (_rdpHost is null || _rdpHost.IsDisposed) return;
+            var request = new ConnectionRequest(
+                generation,
+                settings.ConnectionMode == ConnectionMode.ChildSession,
+                settings.DesktopWidth,
+                settings.DesktopHeight,
+                settings.ColorDepth,
+                port,
+                settings.SmartSizing,
+                settings.SendSystemShortcutsToRemote,
+                settings.AudioRedirected,
+                _cloneUsername,
+                _clonePassword);
 
-                    if (settings.ConnectionMode == ConnectionMode.ChildSession)
-                    {
-                        var hookCheck = _environmentVerifier.CheckRdpWrapperHook();
-                        if (!hookCheck.Pass)
-                        {
-                            _logger.LogWarning("RDP Wrapper hook detected; child session will fail: {Detail}", hookCheck.Detail);
-                            System.Windows.Forms.MessageBox.Show(
-                                Loc.T("Box_WrapperConflict"),
-                                Loc.T("Box_WrapperConflictTitle"),
-                                System.Windows.Forms.MessageBoxButtons.OK,
-                                System.Windows.Forms.MessageBoxIcon.Warning);
-                            ResetConnectUi("Conn_WrapperConflict");
-                            return;
-                        }
-
-                        var enableResult = _sessionManager.EnableChildSessions();
-                        _logger.LogInformation("WTSEnableChildSessions(true) before connect returned {Result}", enableResult);
-
-                        _rdpHost.ConnectToChildSession(
-                            settings.DesktopWidth, settings.DesktopHeight, settings.ColorDepth,
-                            port, settings.SmartSizing,
-                            settings.SendSystemShortcutsToRemote, settings.AudioRedirected);
-                    }
-                    else
-                    {
-                        _rdpHost.Connect(
-                            settings.DesktopWidth, settings.DesktopHeight, settings.ColorDepth,
-                            port, settings.SmartSizing,
-                            settings.SendSystemShortcutsToRemote, settings.AudioRedirected,
-                            userName: _cloneUsername, password: _clonePassword,
-                            useChildSession: false);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    // Routed through the normal reset — letting it escape would leave
-                    // the UI in a half-connected state.
-                    _logger.LogError(ex, "Deferred connect body failed");
-                    ResetConnectUi("Conn_Failed");
-                }
-            }));
+            _defer(() => _defer(() => Dial(host, request, generation)));
 
             _connectEnabled = false;
             _disconnectEnabled = true;
@@ -419,10 +414,75 @@ public sealed class ConnectionController
         }
         catch (Exception ex)
         {
+            if (!IsCurrentAttempt(generation)) return;
             _logger.LogError(ex, "Connect failed");
             ResetConnectUi("Conn_Failed");
             System.Windows.Forms.MessageBox.Show(Loc.F("Box_ConnectFailed", ex.Message), Loc.T("Box_ConnectFailTitle"),
                 System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Error);
+        }
+    }
+
+    /// <summary>True while this attempt is still the one allowed to mutate state.</summary>
+    private bool IsCurrentAttempt(long generation) =>
+        !_closing && _attempts.IsCurrent(generation);
+
+    /// <summary>
+    /// Issues the dial from the deferred dispatcher callback. Re-checks ownership
+    /// immediately before touching the captured host so an old queued callback can
+    /// never drive a successor's ActiveX control.
+    /// </summary>
+    private void Dial(RdpActiveXHost host, ConnectionRequest request, long generation)
+    {
+        if (!IsCurrentAttempt(generation)
+            || !ReferenceEquals(host, _rdpHost)
+            || host.IsDisposed)
+        {
+            _logger.LogDebug("Discarding stale connect continuation for attempt {Attempt}", generation);
+            return;
+        }
+
+        try
+        {
+            if (request.ChildSession)
+            {
+                var hookCheck = _environmentVerifier.CheckRdpWrapperHook();
+                if (!hookCheck.Pass)
+                {
+                    _logger.LogWarning("RDP Wrapper hook detected; child session will fail: {Detail}", hookCheck.Detail);
+                    System.Windows.Forms.MessageBox.Show(
+                        Loc.T("Box_WrapperConflict"),
+                        Loc.T("Box_WrapperConflictTitle"),
+                        System.Windows.Forms.MessageBoxButtons.OK,
+                        System.Windows.Forms.MessageBoxIcon.Warning);
+                    ResetConnectUi("Conn_WrapperConflict");
+                    return;
+                }
+
+                var enableResult = _sessionManager.EnableChildSessions();
+                _logger.LogInformation("WTSEnableChildSessions(true) before connect returned {Result}", enableResult);
+
+                host.ConnectToChildSession(
+                    request.Width, request.Height, request.ColorDepth,
+                    request.Port, request.SmartSizing,
+                    request.SendSystemShortcuts, request.AudioRedirected);
+            }
+            else
+            {
+                host.Connect(
+                    request.Width, request.Height, request.ColorDepth,
+                    request.Port, request.SmartSizing,
+                    request.SendSystemShortcuts, request.AudioRedirected,
+                    userName: request.UserName, password: request.Password,
+                    useChildSession: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            // Routed through the normal reset — letting it escape would leave
+            // the UI in a half-connected state. A revoked attempt is ignored.
+            _logger.LogError(ex, "Deferred connect body failed");
+            if (IsCurrentAttempt(generation))
+                ResetConnectUi("Conn_Failed");
         }
     }
 
@@ -432,6 +492,8 @@ public sealed class ConnectionController
     /// </summary>
     private void ResetConnectUi(string statusKey)
     {
+        _attempts.Revoke();
+        _attemptCts?.Cancel();
         _connecting = false;
         _isConnected = false;
         Volatile.Write(ref _connectDeadline, 0);
@@ -475,6 +537,13 @@ public sealed class ConnectionController
 
     public void Disconnect()
     {
+        // Revoke FIRST: the host's later OnDisconnected/OnLoginComplete callbacks
+        // carry the old attempt id and must be ignored. Cancelling the attempt CTS
+        // also aborts a listener probe still in flight.
+        _attempts.Revoke();
+        _attemptCts?.Cancel();
+        _agentHeartbeat?.Dispose();
+        _agentHeartbeat = null;
         _rdpHost?.DisconnectSession();
         _connectEnabled = true;
         _disconnectEnabled = false;
@@ -486,8 +555,7 @@ public sealed class ConnectionController
         SetStatusText("Conn_Disconnected");
         _connecting = false;
         _isConnected = false;
-        _disconnectPollSuppressUntil = Environment.TickCount64 + 5000;
-        _userDisconnectAt = Environment.TickCount64;
+        Volatile.Write(ref _connectDeadline, 0);
         TrayConnectedChanged?.Invoke(false);
     }
 
@@ -505,6 +573,10 @@ public sealed class ConnectionController
             "AkiSpace", System.Windows.Forms.MessageBoxButtons.YesNo, System.Windows.Forms.MessageBoxIcon.Question);
         if (confirm != System.Windows.Forms.DialogResult.Yes) return;
 
+        _attempts.Revoke();
+        _attemptCts?.Cancel();
+        _agentHeartbeat?.Dispose();
+        _agentHeartbeat = null;
         if (_sessionManager.LogoffChildSession(sid.Value))
         {
             TearDownRdpHost();
@@ -575,23 +647,13 @@ public sealed class ConnectionController
 
     // ---------------------------------------------------------------- Agent Launch
 
-    private void LaunchAgentInChildSession()
+    private async Task LaunchAgentInChildSessionAsync(long generation)
     {
         try
         {
-            // Server-scoped only: the pipe server holds the expected nonce for the
-            // handshake; keeping a second copy of the secret in this field for the
-            // process lifetime serves nothing.
+            if (!_attempts.IsGenerationCurrent(generation)) return;
             var nonce = new byte[32];
             System.Security.Cryptography.RandomNumberGenerator.Fill(nonce);
-
-            _pipeServer.SetNonce(nonce);
-
-            // Standard-RDP mode: the agent runs under a DIFFERENT account, so the pipe DACL
-            // must also admit the clone account SID (else its connect is denied before the
-            // handshake). Null for child-session mode (same user) → server keeps the tight
-            // primary+SYSTEM-only DACL.
-            _pipeServer.SetAllowedClientSid(TryResolveCloneSid());
 
             var exePath = Environment.ProcessPath
                 ?? Process.GetCurrentProcess().MainModule?.FileName;
@@ -601,80 +663,124 @@ public sealed class ConnectionController
                 return;
             }
 
-            var sid = _sessionManager.TryGetChildSessionId();
+            var sid = _sessionResolver.Resolve(_settingsService.Current.ConnectionMode, _cloneUsername);
             if (sid is null)
             {
-                _logger.LogWarning("No child session id — agent not launched");
+                _logger.LogWarning("No target session id — agent not launched");
                 return;
             }
 
-            // Deliver the nonce out-of-band via a DACL-protected file instead of the command
-            // line — argv leaks via the Task Scheduler task XML under %WINDIR%\System32\Tasks
-            // and the child process PEB.
-            var nonceFilePath = WriteNonceToProtectedTempFile(nonce);
-            if (nonceFilePath is null)
+            // Reconfigure BEFORE launch: this revokes any agent authenticated with
+            // the previous nonce. Merely replacing the field would leave the old
+            // agent holding the single pipe instance forever.
+            await _pipeServer.ReconfigureAsync(nonce, TryResolveCloneSid()).ConfigureAwait(false);
+            if (!_attempts.IsGenerationCurrent(generation))
             {
-                _logger.LogWarning("Failed to write nonce file; agent not launched");
+                CleanupAgentHandoff();
                 return;
             }
 
-            var args = $"--agent --nonce-file \"{nonceFilePath}\"";
-            if (_processLauncher.LaunchInChildSession(exePath, sid.Value, args))
+            var launchId = Guid.NewGuid().ToString("N");
+            var descriptorPath = Path.Combine(NonceDirectory(), $"launch_{launchId}.json");
+            var heartbeatPath = Path.Combine(NonceDirectory(), $"heartbeat_{launchId}.bin");
+            var owner = Process.GetCurrentProcess();
+            var descriptor = new AgentLaunchDescriptor(
+                AgentLaunchDescriptor.CurrentVersion,
+                _pipeServer.PipeName,
+                Convert.ToBase64String(nonce),
+                owner.Id,
+                owner.StartTime.ToUniversalTime().Ticks,
+                sid.Value,
+                launchId,
+                heartbeatPath);
+
+            var descriptorBytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(descriptor);
+            if (!WriteProtectedFile(descriptorPath, descriptorBytes))
             {
-                _logger.LogInformation("Agent launched in child session {Sid} (nonce delivered via file)", sid.Value);
+                _logger.LogWarning("Failed to write protected launch descriptor; agent not launched");
+                return;
+            }
+
+            _agentDescriptorPath = descriptorPath;
+            _agentHeartbeat?.Dispose();
+            _agentHeartbeat = new AgentHeartbeatPublisher(heartbeatPath);
+
+            // The descriptor path is inside a quoted argument; it contains only
+            // [A-Za-z0-9_-] because launchId is a GUID and the directory is fixed.
+            var args = $"--agent --launch-file \"{descriptorPath}\"";
+            var launchResult = await Task.Run(
+                () => _processLauncher.LaunchInChildSession(exePath, sid.Value, args)).ConfigureAwait(false);
+
+            if (!_attempts.IsGenerationCurrent(generation))
+            {
+                // Disconnect/Terminate/close won the race while the task was being
+                // registered. Remove the handoff; the launcher's sweeper removes a
+                // task that was already accepted.
+                CleanupAgentHandoff();
+                return;
+            }
+
+            if (launchResult.Started)
+            {
+                _logger.LogInformation("Agent launched in child session {Sid} (protected descriptor + heartbeat)", sid.Value);
                 SetStatusText("Conn_ConnectedAgent", StatusLevel.Good);
+            }
+            else if (launchResult.Status == LaunchStatus.Pending)
+            {
+                // The task was accepted but not observed yet. Keep the descriptor and
+                // heartbeat: the agent may still start, and deleting them now would
+                // guarantee its failure.
+                _logger.LogWarning("Agent launch pending in child session {Sid} (task {Task})", sid.Value, launchResult.TaskName);
+                SetStatusText("Conn_GameMouseWaiting", StatusLevel.InFlight);
             }
             else
             {
-                _logger.LogWarning("Agent launch failed in child session {Sid}", sid.Value);
-                // Launch failed — the agent will never consume the nonce, so delete it here
-                // to avoid orphaning a (DACL-restricted) nonce file on disk.
-                try { File.Delete(nonceFilePath); } catch { /* best-effort */ }
+                _logger.LogWarning("Agent launch failed in child session {Sid}: {Error}", sid.Value, launchResult.Error);
+                CleanupAgentHandoff();
             }
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to launch agent in child session");
+            CleanupAgentHandoff();
+        }
+    }
+
+    /// <summary>Removes a handoff the agent will never consume.</summary>
+    private void CleanupAgentHandoff()
+    {
+        _agentHeartbeat?.Dispose();
+        _agentHeartbeat = null;
+        var path = _agentDescriptorPath;
+        _agentDescriptorPath = null;
+        if (path is not null)
+        {
+            try { File.Delete(path); } catch { /* best-effort */ }
         }
     }
 
     /// <summary>
-    /// Writes the handshake nonce to a uniquely-named file whose DACL grants Read to the
-    /// current identity + SYSTEM + (for standard-RDP mode) the clone account, so the
-    /// separately-launched agent — which may run under a DIFFERENT user — can read it, while
-    /// unrelated local users cannot. The nonce is NEVER placed on the command line (argv leaks
-    /// into the Task Scheduler task XML and the PEB). The agent reads+deletes it via
-    /// <see cref="PipeClient.ReadNonceFromFile"/>.
-    ///
-    /// The file lives under %PROGRAMDATA%\AkiSpace because that tree grants the Users group
-    /// traverse+read by inheritance, letting the clone account (a Users member) reach the
-    /// file; %TEMP% would be per-user and unreadable cross-account.
+    /// Writes a DACL-restricted handoff file (launch descriptor or nonce) whose
+    /// ACL grants the current identity + SYSTEM + (standard-RDP) the clone account,
+    /// so the separately-launched agent can read it while unrelated local users
+    /// cannot. The DACL is applied to the already-open exclusive handle BEFORE any
+    /// bytes are written, closing the write-then-tighten window.
     /// </summary>
-    private string? WriteNonceToProtectedTempFile(byte[] nonce)
+    private bool WriteProtectedFile(string path, byte[] content)
     {
-        var path = Path.Combine(NonceDirectory(), $"nonce_{Guid.NewGuid():N}.bin");
         try
         {
-            // Build the restricted DACL FIRST and create the file WITH it in one atomic
-            // step (FileStream's FileSecurity overload → CreateFile with SECURITY_ATTRIBUTES).
-            // This avoids the write-then-tighten TOCTOU window: the file never exists with
-            // content under %PROGRAMDATA%'s inherited Users:Read ACE. Owner gets Write so it
-            // can write through the handle, Delete so the launch-failure path can remove it.
             var security = new FileSecurity();
             security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
             var identity = WindowsIdentity.GetCurrent();
             security.AddAccessRule(new FileSystemAccessRule(
-                identity.User!, // non-null for an interactive logon token
+                identity.User!,
                 FileSystemRights.Read | FileSystemRights.Write | FileSystemRights.Delete,
                 InheritanceFlags.None, PropagationFlags.None, AccessControlType.Allow));
             security.AddAccessRule(new FileSystemAccessRule(
                 new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
                 FileSystemRights.Read, InheritanceFlags.None,
                 PropagationFlags.None, AccessControlType.Allow));
-            // Clone account (standard-RDP / cross-user mode) — Read so the agent running as
-            // AkiSpaceUser can consume the nonce, + Delete so it can remove the file after
-            // reading (the owner's delete right does not transfer to a different identity).
-            // No-op for same-user child-session mode.
             foreach (var sid in ResolveNonceFileSids())
             {
                 security.AddAccessRule(new FileSystemAccessRule(
@@ -682,29 +788,22 @@ public sealed class ConnectionController
                     PropagationFlags.None, AccessControlType.Allow));
             }
 
-            // .NET 8 dropped the FileStream(FileSecurity) ctor, so we close the TOCTOU window
-            // like this: open with FileShare.None (an exclusive handle — no other process can
-            // open the file at all while we hold it), tighten the DACL via
-            // FileStream.SetAccessControl ON THE ALREADY-OPEN HANDLE (FileInfo.SetAccessControl
-            // would try a second path-open and hit a sharing violation against our exclusive
-            // handle), and only THEN write the nonce bytes. The handle's WriteData access is
-            // fixed at open time and survives the ACL change; the owner has implicit WRITE_DAC
-            // to set it. Net effect: bytes that exist on disk are only ever present under the
-            // restricted DACL, and during the pre-tighten window the file is empty AND locked.
+            // .NET 8 dropped the FileStream(FileSecurity) ctor, so we tighten the
+            // DACL on the already-open exclusive handle and only then write bytes.
             using (var fs = new FileStream(
                 path, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096))
             {
                 fs.SetAccessControl(security);
-                fs.Write(nonce, 0, nonce.Length);
+                fs.Write(content, 0, content.Length);
                 fs.Flush(flushToDisk: true);
             }
-            return path;
+            return true;
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to secure nonce file {Path}", path);
+            _logger.LogWarning(ex, "Failed to secure handoff file {Path}", path);
             try { File.Delete(path); } catch { /* best-effort */ }
-            return null;
+            return false;
         }
     }
 
@@ -729,8 +828,15 @@ public sealed class ConnectionController
     {
         try
         {
-            foreach (var file in Directory.EnumerateFiles(NonceDirectory(), "nonce_*.bin"))
+            foreach (var file in Directory.EnumerateFiles(NonceDirectory(), "*"))
             {
+                var name = Path.GetFileName(file);
+                if (!name.StartsWith("nonce_", StringComparison.Ordinal)
+                    && !name.StartsWith("launch_", StringComparison.Ordinal)
+                    && !name.StartsWith("heartbeat_", StringComparison.Ordinal))
+                {
+                    continue;
+                }
                 try
                 {
                     File.Delete(file);
@@ -805,7 +911,7 @@ public sealed class ConnectionController
 
     public void LaunchProgramInChildSession()
     {
-        var sid = _sessionManager.TryGetChildSessionId();
+        var sid = _sessionResolver.Resolve(_settingsService.Current.ConnectionMode, _cloneUsername);
         if (sid is null)
         {
             System.Windows.Forms.MessageBox.Show(Loc.T("Box_ConnectFirst"), "AkiSpace",
@@ -828,7 +934,8 @@ public sealed class ConnectionController
         {
             try
             {
-                if (_processLauncher.LaunchInChildSession(fileName, sessionId))
+                var result = _processLauncher.LaunchInChildSession(fileName, sessionId);
+                if (result.Accepted)
                 {
                     _defer(() => SetStatusText("Conn_Launched", StatusLevel.Good,
                         Path.GetFileName(fileName), sessionId));
@@ -852,10 +959,19 @@ public sealed class ConnectionController
 
     // ---------------------------------------------------------------- RDP Events
 
-    private void OnRdpLoginComplete()
+    private void OnRdpLoginComplete(long attempt)
     {
         if (_closing) return;
+        // A login delivered after Disconnect/Terminate/close belongs to a revoked
+        // attempt. Acting on it would resurrect the session, launch the agent and
+        // run the auto-launch program after the user already cancelled.
+        if (!_attempts.IsCurrent(attempt))
+        {
+            _logger.LogInformation("Ignoring login completion from revoked attempt {Attempt}", attempt);
+            return;
+        }
         _logger.LogInformation("RDP login complete event");
+        _attempts.Complete(attempt);
         Volatile.Write(ref _connectDeadline, 0);
         _statusKey = "Conn_Ready";
         _statusLevel = StatusLevel.Good;
@@ -872,9 +988,9 @@ public sealed class ConnectionController
         // and performs several Task Scheduler COM calls — keep both off the UI thread.
         if (_settingsService.Current.ConnectionMode != ConnectionMode.ChildSession)
         {
-            _ = Task.Run(() =>
+            _ = Task.Run(async () =>
             {
-                try { LaunchAgentInChildSession(); }
+                try { await LaunchAgentInChildSessionAsync(attempt).ConfigureAwait(false); }
                 catch (Exception ex) { _logger.LogError(ex, "Agent launch failed"); }
             });
         }
@@ -882,17 +998,23 @@ public sealed class ConnectionController
         var launchPath = _settingsService.Current.LaunchProgramPath;
         if (!string.IsNullOrWhiteSpace(launchPath))
         {
-            var sid = _sessionManager.TryGetChildSessionId();
+            var sid = _sessionResolver.Resolve(_settingsService.Current.ConnectionMode, _cloneUsername);
             if (sid.HasValue)
             {
                 _ = Task.Run(() =>
                 {
                     try
                     {
-                        if (_processLauncher.LaunchInChildSession(launchPath, sid.Value))
-                            _logger.LogInformation("Auto-launched {Exe} in child session {Sid}", launchPath, sid.Value);
+                        if (!_attempts.IsGenerationCurrent(attempt))
+                        {
+                            _logger.LogInformation("Auto-launch skipped: attempt {Attempt} was revoked", attempt);
+                            return;
+                        }
+                        var result = _processLauncher.LaunchInChildSession(launchPath, sid.Value);
+                        if (result.Accepted)
+                            _logger.LogInformation("Auto-launched {Exe} in child session {Sid} ({Status})", launchPath, sid.Value, result.Status);
                         else
-                            _logger.LogWarning("Auto-launch failed for {Exe} in child session {Sid}", launchPath, sid.Value);
+                            _logger.LogWarning("Auto-launch failed for {Exe} in child session {Sid}: {Error}", launchPath, sid.Value, result.Error);
                     }
                     catch (Exception ex)
                     {
@@ -907,14 +1029,22 @@ public sealed class ConnectionController
         }
     }
 
-    private void OnRdpConnectionFailed(string reason)
+    private void OnRdpConnectionFailed(long attempt, string reason)
     {
         if (_closing) return;
-        // An explicit user Disconnect also fires OnDisconnected (mapped here); the
-        // "已断开" terminal state is already on screen — never turn it into an error.
-        if (Environment.TickCount64 - Volatile.Read(ref _userDisconnectAt) < 5000)
+        // Attempt identity replaced the old 5-second timestamp window: a new
+        // attempt failing fast after a user disconnect is a real failure and must
+        // be surfaced, while the old attempt's disconnect callback is ignored.
+        // Gating on the GENERATION (not IsCurrent) keeps that filter and additionally
+        // surfaces a completed-but-not-revoked attempt's failure: after Complete
+        // releases ownership at login, a mid-session disconnect is the session's
+        // death and must reset the UI, exactly as the pre-identity baseline did. A
+        // revoked attempt (Disconnect/Terminate/close advanced the generation) is
+        // still ignored, and ResetConnectUi's Revoke then invalidates the
+        // agent/auto-launch continuations gated on IsGenerationCurrent.
+        if (!_attempts.IsGenerationCurrent(attempt))
         {
-            _logger.LogInformation("Ignoring failure event after user-initiated disconnect: {Reason}", reason);
+            _logger.LogInformation("Ignoring failure from revoked attempt {Attempt}: {Reason}", attempt, reason);
             return;
         }
         _logger.LogWarning("RDP connection failed: {Reason}", reason);
@@ -934,9 +1064,10 @@ public sealed class ConnectionController
         var hook = _environmentVerifier.CheckRdpWrapperHook();
         var osPort = _sessionManager.GetConfiguredRdpPort();
         var portMatch = _lastDialPort == osPort;
-        var enriched = reason + "\n诊断信息：\n"
-            + $"  ServiceDll hook: {(hook.Pass ? "未检测到 ✓" : hook.Detail)}\n"
-            + $"  拨号端口: {_lastDialPort}  系统配置端口: {osPort}{(portMatch ? " ✓" : " ⚠ 不一致")}";
+        var enriched = reason + "\n" + Loc.T("Conn_DiagHeader") + "\n"
+            + "  " + Loc.F("Conn_DiagHook", hook.Pass ? Loc.T("Conn_DiagNone") : hook.Detail) + "\n"
+            + "  " + Loc.F("Conn_DiagPort", _lastDialPort, osPort,
+                Loc.T(portMatch ? "Conn_DiagPortMatch" : "Conn_DiagPortMismatch"));
         System.Windows.Forms.MessageBox.Show(enriched, Loc.T("Box_ConnectFailTitle"),
             System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Warning);
     }
@@ -976,9 +1107,16 @@ public sealed class ConnectionController
             if (_rdpHost != null)
             {
                 RefreshRdpHandles();
-                var connected = _rdpHost.GetConnectedState();
+                // Only the host owned by the current attempt may contribute state.
+                // A host retained across Disconnect carries the old attempt id and
+                // must not flicker the UI back to "connected".
+                var hostCurrent = _rdpHost.AttemptId == _attempts.CurrentGeneration;
+                var phase = hostCurrent
+                    ? _rdpHost.GetConnectionPhase()
+                    : RdpConnectionPhase.Disconnected;
+                var connected = phase == RdpConnectionPhase.Connected;
                 var deadline = Volatile.Read(ref _connectDeadline);
-                if (_connecting && connected)
+                if (_connecting && connected && hostCurrent)
                 {
                     // Login completed between events — lift the in-flight gate here so
                     // the poll's own status assignment below is consistent with state.
@@ -987,23 +1125,20 @@ public sealed class ConnectionController
                 if (_connecting && deadline != 0 && Environment.TickCount64 > deadline)
                 {
                     // The dial never completed and never fired OnDisconnected (wedged
-                    // broker) — tear the attempt down and surface a terminal state
-                    // instead of holding "connecting" forever.
-                    _logger.LogWarning("Connect timed out after {Seconds}s (no login event, Connected={Connected})",
-                        ConnectTimeoutMs / 1000, connected);
+                    // broker, or a control parked in the "establishing" phase) — tear
+                    // the attempt down and surface a terminal state instead of holding
+                    // "connecting" forever. Phase 2 must never clear the deadline.
+                    _logger.LogWarning("Connect timed out after {Seconds}s (no login event, phase={Phase})",
+                        ConnectTimeoutMs / 1000, phase);
                     Volatile.Write(ref _connectDeadline, 0);
                     ResetConnectUi("Conn_Timeout");
                     TearDownRdpHost();
                     return;
                 }
                 // While connecting, the in-flight status ("connecting to …", amber dot)
-                // must stand: GetConnectedState() is false for the whole negotiation and
-                // the poll would otherwise overwrite it with "not connected". Same for
-                // the post-disconnect suppression window (see field comment); a
-                // reconnect's own status updates come through events, so skipping the
-                // poll's overwrite there is harmless.
-                var pollOverwriteAllowed = !_connecting
-                    && Environment.TickCount64 >= Volatile.Read(ref _disconnectPollSuppressUntil);
+                // must stand: MSTSC reports phase 2 for the whole negotiation and the
+                // poll would otherwise overwrite it with "not connected".
+                var pollOverwriteAllowed = !_connecting;
                 if (pollOverwriteAllowed)
                 {
                     if (connected && _mouseForwarder.IsGameMouseModeEnabled && !_mouseForwarder.IsAgentConnected)
@@ -1024,11 +1159,6 @@ public sealed class ConnectionController
                     _isConnected = connected;
                     ApplyState();
                     TrayConnectedChanged?.Invoke(connected);
-                }
-                else if (!connected && !_connecting)
-                {
-                    // Settled earlier than expected — lift the suppression immediately.
-                    Volatile.Write(ref _disconnectPollSuppressUntil, 0);
                 }
             }
             else if (!_connecting && Volatile.Read(ref _connectDeadline) != 0)

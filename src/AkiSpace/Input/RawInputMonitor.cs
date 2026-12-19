@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using AkiSpace.Native;
 using Microsoft.Extensions.Logging;
@@ -39,6 +40,10 @@ public sealed class RawInputMonitor : IRawInputMonitor, IDisposable
     private readonly object _hwndLock = new();
     private int _subscriberCount;
     private int _disposed;
+    // Identifies which thread currently owns the process-wide raw-input
+    // registration. A stale thread's RIDEV_REMOVE must not unregister the
+    // replacement thread's INPUTSINK registration.
+    private int _registrationGeneration;
 
     public RawInputMonitor(ILogger<RawInputMonitor> logger)
     {
@@ -184,7 +189,8 @@ public sealed class RawInputMonitor : IRawInputMonitor, IDisposable
             hwndSource.Dispose();
             return;
         }
-        _logger.LogDebug("Raw input device registered (mouse, INPUTSINK)");
+        var registrationGeneration = Interlocked.Increment(ref _registrationGeneration);
+        _logger.LogDebug("Raw input device registered (mouse, INPUTSINK, generation {Generation})", registrationGeneration);
 
         try
         {
@@ -192,19 +198,27 @@ public sealed class RawInputMonitor : IRawInputMonitor, IDisposable
         }
         finally
         {
-            // Unregister on exit. RIDEV_REMOVE requires a NULL hwndTarget to remove
-            // all registrations for this usage page/usage (a non-NULL target makes
-            // the call fail with ERROR_INVALID_PARAMETER on some configurations).
-            var remove = new User32.RAWINPUTDEVICE
+            // Only the CURRENT registration owner may unregister. RIDEV_REMOVE with
+            // a NULL target removes ALL mouse registrations in the process, so a
+            // stale thread (join timed out, replacement already registered) doing
+            // this would silently deafen the replacement monitor.
+            if (Volatile.Read(ref _registrationGeneration) == registrationGeneration)
             {
-                usUsagePage = 0x01,
-                usUsage = 0x02,
-                dwFlags = InputConstants.RIDEV_REMOVE,
-                hwndTarget = IntPtr.Zero,
-            };
-            if (!User32.RegisterRawInputDevices(new[] { remove }, 1, (uint)Marshal.SizeOf<User32.RAWINPUTDEVICE>()))
+                var remove = new User32.RAWINPUTDEVICE
+                {
+                    usUsagePage = 0x01,
+                    usUsage = 0x02,
+                    dwFlags = InputConstants.RIDEV_REMOVE,
+                    hwndTarget = IntPtr.Zero,
+                };
+                if (!User32.RegisterRawInputDevices(new[] { remove }, 1, (uint)Marshal.SizeOf<User32.RAWINPUTDEVICE>()))
+                {
+                    _logger.LogDebug("Raw input unregister failed, Win32 error {Error}", Marshal.GetLastWin32Error());
+                }
+            }
+            else
             {
-                _logger.LogDebug("Raw input unregister failed, Win32 error {Error}", Marshal.GetLastWin32Error());
+                _logger.LogDebug("Skipping raw input unregister: a newer registration generation owns the device");
             }
             ClearPublishedHandle(myHwnd);
             hwndSource.Dispose();
@@ -241,7 +255,10 @@ public sealed class RawInputMonitor : IRawInputMonitor, IDisposable
                 var deltaY = raw.mouse.lLastY;
                 if (deltaX == 0 && deltaY == 0) return;
 
-                var evt = new RelativeMouseMoveEventArgs(deltaX, deltaY, DateTime.UtcNow.Ticks);
+                // Monotonic ticks, matching the Stopwatch.Frequency conversion used
+                // by the replay pacer. DateTime ticks use a different frequency and
+                // would make every delay calculation meaningless.
+                var evt = new RelativeMouseMoveEventArgs(deltaX, deltaY, Stopwatch.GetTimestamp());
                 Subscription[]? snapshot = null;
                 lock (_gate)
                 {
@@ -326,7 +343,12 @@ public sealed class RawInputMonitor : IRawInputMonitor, IDisposable
         public HiddenWindowHost(ILogger logger)
         {
             _logger = logger;
-            _module = Marshal.GetHINSTANCE(typeof(HiddenWindowHost).Module);
+            // Single-file publish has no assembly file on disk; Marshal.GetHINSTANCE
+            // returns -1 there and trips IL3002. The executable module handle is the
+            // correct hInstance for a window class either way.
+            _module = GetModuleHandle(null);
+            if (_module == IntPtr.Zero)
+                throw new InvalidOperationException($"GetModuleHandle failed: {Marshal.GetLastWin32Error()}");
             _className = "AkiSpaceRawInputWindow_" + Guid.NewGuid().ToString("N");
 
             var wndProc = new User32.WndProcDelegate(WndProc);
@@ -349,6 +371,9 @@ public sealed class RawInputMonitor : IRawInputMonitor, IDisposable
         }
 
         public IntPtr Handle => _hwnd;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
         public void RunMessageLoop()
         {

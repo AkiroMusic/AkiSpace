@@ -23,6 +23,10 @@ public sealed class AgentRunner
     // Accumulated elapsed ticks that triggers flushing a SendInput sub-group.
     // Stopwatch.Frequency is a runtime-static (not a compile-time constant), so this must be static readonly.
     private static readonly long GroupThresholdTicks = Stopwatch.Frequency * 8 / 1000; // ~8ms
+    // Never pace input older than this. A peer-controlled or stale timestamp must
+    // not park the consumer behind seconds/minutes of delay.
+    private static readonly long MaxReplayAgeTicks = Stopwatch.Frequency / 20; // 50ms
+    private const int MaxPaceDelayMs = 50;
 
     private readonly ILogger<AgentRunner> _logger;
     private readonly PipeClient _pipeClient;
@@ -31,13 +35,20 @@ public sealed class AgentRunner
     // motion can enqueue faster than it drains. An unbounded channel would grow
     // memory without limit and stretch input latency toward minutes; dropping the
     // OLDEST backlog keeps the clone cursor near-real-time instead.
-    private readonly Channel<RelativeMouseBatch> _batches =
-        Channel.CreateBounded<RelativeMouseBatch>(new BoundedChannelOptions(1024)
+    private readonly Channel<ReplayWork> _batches =
+        Channel.CreateBounded<ReplayWork>(new BoundedChannelOptions(1024)
         {
             SingleReader = true,
             SingleWriter = false,
             FullMode = BoundedChannelFullMode.DropOldest,
         });
+
+    /// <summary>
+    /// A batch is bound to the connection that DELIVERED it. Results go back on
+    /// that same connection; a reconnect never inherits queued work or an old
+    /// result. This is the local epoch — no wire-level session id is required.
+    /// </summary>
+    private sealed record ReplayWork(PipeConnection Source, RelativeMouseBatch Batch);
 
     public AgentRunner(ILogger<AgentRunner> logger, PipeClient pipeClient)
     {
@@ -127,49 +138,34 @@ public sealed class AgentRunner
     /// when saturated). The serialized consumer does the actual replay + result send,
     /// guaranteeing FIFO result ordering.
     /// </summary>
-    private void OnBatchReceived(RelativeMouseBatch batch)
+    private void OnBatchReceived(PipeConnection source, RelativeMouseBatch batch)
     {
         // With DropOldest, TryWrite only fails on a completed channel — the drop
         // policy itself is invisible here. Drops are detected on the consumer side
         // via sequence gaps (see ConsumeBatchesAsync).
-        _batches.Writer.TryWrite(batch);
+        _batches.Writer.TryWrite(new ReplayWork(source, batch));
     }
 
     /// <summary>
-    /// Single-threaded consumer: replays each batch, then awaits its result send,
-    /// logging (never swallowing) any failure. Runs until cancelled or completed.
-    /// Sequence gaps mark DropOldest losses that the writer side cannot see.
-    /// <para>
-    /// Stale batches are dropped HERE, not by an external drain: the channel is
-    /// declared <c>SingleReader</c>, so a concurrent TryRead from another thread
-    /// (a "drain on disconnect") violates the contract and corrupts the reader's
-    /// state. A batch dequeued while the pipe is down belongs to the dead
-    /// connection — replaying it after a reconnect would inject stale motion, and
-    /// its result would ride the NEW connection. The primary clears its own
-    /// accumulation on disconnect, so nothing is owed to it either. A replay
-    /// already in flight spans at most one ~8 ms sub-group — bounded by the ≥1 s
-    /// reconnect backoff, so no stale result can cross onto a new connection.
-    /// </para>
-    /// <para>
-    /// The loop is a plain 2 ms TryRead poll, deliberately NOT a parked
-    /// <c>ReadAllAsync</c>/<c>WaitToReadAsync</c>: after drop-heavy bursts and
-    /// reconnects the reader re-arms many times, and a stranded waiter (e.g. one
-    /// abandoned by a <c>WaitAsync</c> timeout, which stays registered — every
-    /// later write then completes the ABANDONED waiter and the live reader
-    /// starves) would silently freeze the replay pipeline. A 2 ms poll adds at
-    /// most 2 ms of latency — far below the ~8 ms replay-group pacing — and
-    /// cannot strand by construction.
-    /// </para>
+    /// Single-threaded consumer: replays each batch, then awaits its result on the
+    /// SAME connection that delivered it. A batch dequeued while its source is gone
+    /// is discarded; cancellation is linked to the source's lifetime so a delayed
+    /// replay cannot continue (or report a result) after a reconnect. Sequence
+    /// tracking resets when the source changes.
     /// </summary>
     private async Task ConsumeBatchesAsync(CancellationToken ct)
     {
         ulong? lastSeen = null;
+        PipeConnection? lastSource = null;
         var staleDropped = 0;
+
         while (!ct.IsCancellationRequested)
         {
-            while (_batches.Reader.TryRead(out var batch))
+            while (_batches.Reader.TryRead(out var work))
             {
-                if (!_pipeClient.IsConnected)
+                var source = work.Source;
+                var batch = work.Batch;
+                if (!source.IsConnected)
                 {
                     staleDropped++;
                     continue;
@@ -179,6 +175,12 @@ public sealed class AgentRunner
                     _logger.LogInformation(
                         "Discarded {Count} batch(es) queued for the dead connection", staleDropped);
                     staleDropped = 0;
+                }
+
+                if (!ReferenceEquals(lastSource, source))
+                {
+                    lastSource = source;
+                    lastSeen = null;
                 }
 
                 if (lastSeen is ulong seen && batch.FirstSequence != seen + 1)
@@ -191,19 +193,39 @@ public sealed class AgentRunner
                     ? batch.FirstSequence + (ulong)(batch.Samples.Length - 1)
                     : batch.FirstSequence;
 
-                var handled = await ReplayBatchAsync(batch, ct).ConfigureAwait(false);
+                using var scope = CancellationTokenSource.CreateLinkedTokenSource(ct, source.LifetimeToken);
+                bool handled;
+                try
+                {
+                    handled = await ReplayBatchAsync(batch, scope.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (source.LifetimeToken.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    _logger.LogInformation(
+                        "Replay for batch {Sequence} revoked with its connection; not injecting or reporting",
+                        batch.FirstSequence);
+                    continue;
+                }
+
                 try
                 {
                     // The wire field is LastSequence: cover every sample in the batch,
-                    // not just the first one. (Empty batches keep FirstSequence — a
-                    // length-1-minus-one wrap would report the previous batch's range.)
+                    // not just the first one.
                     var lastSequence = batch.Samples.Length > 0
                         ? batch.FirstSequence + (ulong)(batch.Samples.Length - 1)
                         : batch.FirstSequence;
-                    await _pipeClient.SendResultAsync(
-                        new RelativeMouseResult(lastSequence, handled), ct).ConfigureAwait(false);
+                    await source.SendResultAsync(
+                        new RelativeMouseResult(lastSequence, handled), scope.Token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) { throw; }
+                catch (OperationCanceledException) when (source.LifetimeToken.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    // The delivering connection died before the result was written;
+                    // never let it ride a successor connection.
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    throw;
+                }
                 catch (Exception ex)
                 {
                     _logger.LogWarning(ex, "Failed to send mouse result for batch {Sequence}", batch.FirstSequence);
@@ -212,8 +234,7 @@ public sealed class AgentRunner
 
             await Task.Delay(2, ct).ConfigureAwait(false);
             // The writer completes the channel in RunAsync's finally — an empty AND
-            // completed channel means the runner is shutting down; without this the
-            // poll would spin forever and the finally's `await consumer` would hang.
+            // completed channel means the runner is shutting down.
             if (_batches.Reader.Completion.IsCompleted) break;
         }
     }
@@ -235,6 +256,9 @@ public sealed class AgentRunner
                 if (sample.DeltaX == 0 && sample.DeltaY == 0) continue;
 
                 var relTicks = sample.TimestampTicks - batch.BaseTicks;
+                // Timestamps are peer data. Clamp to the accepted replay window so a
+                // stale/absurd value cannot park this consumer for seconds.
+                relTicks = Math.Clamp(relTicks, 0, MaxReplayAgeTicks);
 
                 // Flush the current sub-group once it spans more than the threshold.
                 if (group.Count > 0 && relTicks - groupTicks > GroupThresholdTicks)
@@ -279,6 +303,8 @@ public sealed class AgentRunner
         var targetMs = relTicks * 1000.0 / Stopwatch.Frequency;
         var elapsedMs = (Stopwatch.GetTimestamp() - replayStart) * 1000.0 / Stopwatch.Frequency;
         var delayMs = targetMs - elapsedMs;
+        // Pacing is a smoothing hint, never a way to hold the FIFO hostage.
+        delayMs = Math.Clamp(delayMs, 0, MaxPaceDelayMs);
         if (delayMs > 0)
         {
             await Task.Delay(TimeSpan.FromMilliseconds(delayMs), ct).ConfigureAwait(false);

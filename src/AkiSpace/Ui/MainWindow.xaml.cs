@@ -37,10 +37,11 @@ public partial class MainWindow : Window
 
         SourceInitialized += (_, _) =>
         {
-            ApplyDarkTitleBar();
+            ApplyThemeTitleBar();
             var source = (HwndSource)PresentationSource.FromVisual(this)!;
             source.AddHook(WndProcHook);
         };
+        ThemeManager.Current.ThemeChanged += OnThemeChanged;
 
         UpdateLanguageButton();
         Loc.LanguageChanged += OnLanguageChangedUi;
@@ -296,17 +297,20 @@ public partial class MainWindow : Window
 
     // ---------------------------------------------------------------- window chrome / session end
 
-    private void ApplyDarkTitleBar()
+    private void OnThemeChanged(object? sender, string theme) => ApplyThemeTitleBar();
+
+    private void ApplyThemeTitleBar()
     {
         try
         {
             var hwnd = new WindowInteropHelper(this).Handle;
-            int value = 1;
+            if (hwnd == IntPtr.Zero) return;
+            int value = ThemeManager.Current.Palette.LightTheme ? 0 : 1;
             User32.DwmSetWindowAttribute(hwnd, User32.DWMWA_USE_IMMERSIVE_DARK_MODE, ref value, sizeof(int));
         }
         catch (Exception ex)
         {
-            AppShellServices.LoggerFor<MainWindow>().LogDebug(ex, "Dark titlebar attribute failed");
+            AppShellServices.LoggerFor<MainWindow>().LogDebug(ex, "Theme titlebar attribute failed");
         }
     }
 
@@ -314,13 +318,17 @@ public partial class MainWindow : Window
     {
         const int WM_QUERYENDSESSION = 0x0011;
         const int WM_ENDSESSION = 0x0016;
-        if (msg is WM_QUERYENDSESSION or WM_ENDSESSION)
+        if (msg == WM_QUERYENDSESSION)
         {
-            // Windows is shutting down — the later Closing must NOT log off the child
-            // session (same semantic as WinForms CloseReason != UserClosing). A
-            // CANCELLED shutdown (WM_ENDSESSION, wParam FALSE) must restore the flag,
-            // or a later user close would silently skip LogoffOnExit.
-            _sessionEnding = wParam != IntPtr.Zero;
+            // wParam is reserved/zero for the query. Ending the session is exactly
+            // what this message means; treating wParam as a bool cleared the flag.
+            _sessionEnding = true;
+        }
+        else if (msg == WM_ENDSESSION)
+        {
+            // A cancelled shutdown (wParam FALSE) must restore the flag, or a later
+            // user close would silently skip LogoffOnExit.
+            if (wParam == IntPtr.Zero) _sessionEnding = false;
         }
         return IntPtr.Zero;
     }
@@ -331,6 +339,7 @@ public partial class MainWindow : Window
     protected override void OnClosed(EventArgs e)
     {
         Loc.LanguageChanged -= OnLanguageChangedUi;
+        ThemeManager.Current.ThemeChanged -= OnThemeChanged;
         _toastTimer?.Stop();
         UnbindController();
         base.OnClosed(e);

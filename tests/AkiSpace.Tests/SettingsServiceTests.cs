@@ -67,6 +67,27 @@ public sealed class SettingsServiceTests : IDisposable
         Assert.Equal(new AppSettings().DesktopWidth, service.Current.DesktopWidth);
     }
 
+    [Fact]
+    public void UnreadableDpapiBlob_IsNotUsedAsPassword_AndIsPreservedUntilExplicitClear()
+    {
+        Directory.CreateDirectory(_dir);
+        var path = Path.Combine(_dir, "settings.json");
+        File.WriteAllText(path, "{\"ClonePassword\":\"DPAPI:AAAA\"}");
+
+        var service = Create();
+        // Unavailable credential is exposed as empty so the connect flow re-prompts.
+        Assert.Equal(string.Empty, service.Current.ClonePassword);
+
+        // An unrelated save must NOT destroy the only on-disk ciphertext.
+        service.Update(s => s.GameMouseModeEnabled = true);
+        Assert.Contains("DPAPI:AAAA", File.ReadAllText(path));
+
+        // An explicit clear removes it.
+        service.Update(_ => { }, clearClonePassword: true);
+        Assert.DoesNotContain("DPAPI:AAAA", File.ReadAllText(path));
+        Assert.Equal(string.Empty, service.Current.ClonePassword);
+    }
+
     public void Dispose()
     {
         try { Directory.Delete(_dir, recursive: true); } catch { /* best-effort */ }

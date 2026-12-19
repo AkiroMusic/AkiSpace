@@ -1,3 +1,6 @@
+Status: final stable release v0.9.0 — the project is concluded; downloads and forks remain welcome.
+状态：最终稳定版 v0.9.0 —— 项目已收官；欢迎继续下载与 fork。
+
 # AkiSpace — Desktop Clone
 
 [![Website](https://img.shields.io/badge/site-akiromusic.github.io-6D82FF)](https://akiromusic.github.io/AkiSpace/)
@@ -37,7 +40,7 @@ Create a second independent desktop session ("Desktop Clone") on a single Window
 ## Requirements
 
 - Windows 10/11 (**Home edition requires RDP Wrapper** — see below)
-- .NET 8 Desktop Runtime (or .NET 8 SDK installed)
+- .NET 10 Desktop Runtime (or .NET 10 SDK installed)
 - Admin rights only for "One-click Fix" (manifest is `asInvoker`; UAC elevation on demand for registry/firewall/service ops)
 - **One local account with password** for clone session (RDP forbids password-less remote logon)
 
@@ -49,7 +52,7 @@ Create a second independent desktop session ("Desktop Clone") on a single Window
    ```
    dotnet build src/AkiSpace/AkiSpace.csproj
    ```
-   Output: `src/AkiSpace/bin/Debug/net8.0-windows/AkiSpace.exe`
+   Output: `src/AkiSpace/bin/Debug/net10.0-windows/AkiSpace.exe`
 
 2. **Unlock Multi-Session (Home edition required)**: See below.
 
@@ -117,16 +120,16 @@ Back in AkiSpace → "Environment Check/Repair" → "Recheck". All should show �
 
 ## Security Notes
 
-AkiSpace's "One-Click Fix" installs a **single** inbound firewall rule. Windows Firewall never inspects loopback (`127.0.0.1`/`::1`) traffic — it is permitted at a higher WFP sub-layer — so an "allow 127.0.0.1" rule would be a no-op. Instead the fix adds one **block** rule on the RDP port (3389 or the configured port) with `remoteip=any`, which stops every genuine remote client while loopback RDP keeps working via the firewall's loopback bypass. Block rules also take precedence over allow rules, so this reliably closes the port remotely. It also deletes the default `Remote Desktop - User Mode (TCP-In)` rule that ships with some Windows editions if present, so it can't shadow the block. Both Standard RDP and Child Session use this port.
+AkiSpace's "One-Click Fix" manages **two app-owned inbound block rules** (TCP and UDP) on the RDP port. Windows Firewall never inspects loopback (`127.0.0.1`/`::1`) traffic — it is permitted at a higher WFP sub-layer — so an "allow 127.0.0.1" rule would be a no-op. Instead the fix adds block rules with `remoteip=any`, which stop every genuine remote client while loopback RDP keeps working via the firewall's loopback bypass. Block rules take precedence over allow rules, so Windows' built-in RDP rules do not need to be deleted (their localized display names are also unreliable to match). Before enabling/restarting the listener, the repair verifies the exact rule attributes and that the firewall is enabled for every profile; if that boundary cannot be established, later steps are skipped. Both Standard RDP and Child Session use this port.
 
 Other security defaults:
-- **Clone password at rest** is DPAPI-encrypted (`DataProtectionScope.CurrentUser`). Plaintext on disk has been removed; copying the file to another user account or machine returns the literal fallback with a logged warning. There is no built-in default password: the first Standard-RDP connect prompts for it and it is persisted DPAPI-encrypted.
+- **Clone password at rest** is DPAPI-encrypted (`DataProtectionScope.CurrentUser`). If the blob cannot be decrypted (different user/machine, corruption), the app keeps the ciphertext on disk but treats the credential as unavailable and re-prompts on the next Standard-RDP connect — it never sends the blob as a password. There is no built-in default password.
 - **`AuthenticationLevel=2`** (AttemptAuthentication) on the local RDP connection: localhost cert mismatch is logged/warned instead of silently skipped. A one-time cert warning may appear on first connect.
 - **One-Click Fix** now only disables the RDP Wrapper TermWrap hook when the user is in **child-session mode** (or ticks the explicit override). Standard-RDP-on-Home users no longer have their multi-session unlock silently stripped.
 
 ```powershell
-# Optional belt-and-suspenders: confirm the AkiSpace block rule exists and the default public rule is gone
-Get-NetFirewallRule | Where-Object {$_.DisplayName -like "*RDP*"} | Format-Table Name, DisplayName, Direction, Action
+# Optional belt-and-suspenders: confirm the app-owned TCP/UDP block rules exist
+Get-NetFirewallRule | Where-Object {$_.DisplayName -like "AkiSpace*"} | Format-Table Name, DisplayName, Direction, Action
 ```
 
 > ⚠️ **Windows Update Risk**: Though TermWrap doesn't patch termsrv.dll directly, major updates may still affect compatibility. Re-run Environment Check after updates.
@@ -160,7 +163,7 @@ Main Desktop (Session 1, Your Account)         Clone Session (Session 2, AkiSpac
 | Mouse Forward | `Input/MouseForwarder.cs` | Accumulate/direction-reverse flush/10ms batch/Alt release |
 | Cursor Mgmt | `Input/CursorCapture.cs` | ClipCursor + ShowCursor(false) paired restore |
 | Elevated Launch | `Services/ProcessLauncher.cs` | Task Scheduler COM (TASK_RUN_USE_SESSION_ID) |
-| Env Check | `Services/EnvironmentVerifier.cs` | 10 prerequisite checks/fixes |
+| Env Check | `Services/EnvironmentVerifier.cs` | 11 prerequisite checks/fixes |
 
 ---
 
@@ -178,7 +181,7 @@ Main Desktop (Session 1, Your Account)         Clone Session (Session 2, AkiSpac
 
 ```
 AkiSpace.slnx
-src/AkiSpace/          Main App (WPF + WinForms interop, net8.0-windows)
+src/AkiSpace/          Main App (WPF + WinForms interop, net10.0-windows)
   Native/              P/Invoke + COM Interfaces
   Services/            Session Mgmt/Settings/Env Check/Process Launch
   Ipc/                 Named Pipes + Binary Frame Protocol
@@ -235,7 +238,7 @@ Run Self-Test: `dotnet run --project tools/AkiSpace.SelfTest`
 ## 系统要求
 
 - Windows 10/11（**家庭版需要 RDP Wrapper 解锁**，见下文）
-- .NET 8 Desktop Runtime（或已安装 .NET 8 SDK）
+- .NET 10 Desktop Runtime（或已安装 .NET 10 SDK）
 - 管理员权限仅在「一键修复」时需要（应用清单为 `asInvoker`，点击修复时通过 UAC 动态提权执行注册表/防火墙/服务操作）
 - **一个带密码的本地账户**用于分身会话（RDP 不允许无密码账户远程登录）
 
@@ -247,7 +250,7 @@ Run Self-Test: `dotnet run --project tools/AkiSpace.SelfTest`
    ```
    dotnet build src/AkiSpace/AkiSpace.csproj
    ```
-   产物：`src/AkiSpace/bin/Debug/net8.0-windows/AkiSpace.exe`
+   产物：`src/AkiSpace/bin/Debug/net10.0-windows/AkiSpace.exe`
 
 2. **解锁多会话（家庭版必需）**：见下节。
 
@@ -315,16 +318,16 @@ Restart-Service TermService -Force
 
 ## 安全建议
 
-AkiSpace 的「一键修复」只下发**一条**防火墙规则。Windows 防火墙从不检查回环（`127.0.0.1`/`::1`）流量——它在更高的 WFP 子层被放行——所以「允许 127.0.0.1」这类规则其实是空操作。取而代之，修复会在 RDP 端口（3389 或「设置」中配置的端口）上添加一条 `remoteip=any` 的入站**阻断**规则：它拦下所有真正来自远端的连接，而回环 RDP 凭借防火墙的回环旁路照常工作。阻断规则的优先级高于允许规则，因此能可靠地对远端关闭该端口。如果系统自带「Remote Desktop - User Mode (TCP-In)」公开规则也会一并删除（部分 Windows 版本默认带），以免它干扰阻断效果。标准 RDP 模式和子会话模式都通过此端口连接。
+AkiSpace 的「一键修复」管理**两条应用自有入站阻断规则**（TCP 与 UDP）于 RDP 端口。Windows 防火墙从不检查回环（`127.0.0.1`/`::1`）流量——它在更高的 WFP 子层被放行——所以「允许 127.0.0.1」这类规则其实是空操作。取而代之，修复会在 RDP 端口上添加 `remoteip=any` 的阻断规则：它拦下所有真正来自远端的连接，而回环 RDP 凭借防火墙的回环旁路照常工作。阻断规则优先级高于允许规则，因此无需删除 Windows 自带 RDP 规则（其本地化显示名也不可靠）。在启用/重启监听之前，修复会校验规则的完整属性以及所有网络配置文件上的防火墙均已启用；若无法建立该边界，后续步骤会被跳过。标准 RDP 模式和子会话模式都通过此端口连接。
 
 其他安全默认：
-- **分身账户密码静态加密**：使用 DPAPI（`DataProtectionScope.CurrentUser`）加密后落盘 `%APPDATA%\AkiSpace\settings.json`。将文件复制到其他用户/机器将得到带告警日志的字面回退值，强迫重新输入。不再内置默认密码：首次「连接」标准 RDP 时会弹窗询问并加密保存。
+- **分身账户密码静态加密**：使用 DPAPI（`DataProtectionScope.CurrentUser`）加密后落盘 `%APPDATA%\AkiSpace\settings.json`。若密文无法解密（用户/机器变化或损坏），应用会保留磁盘密文，但将凭据视为不可用并在下次标准 RDP 连接时重新询问——绝不会把密文当作密码提交。不再内置默认密码。
 - **本地 RDP `AuthenticationLevel=2`**（AttemptAuthentication）：回环证书不匹配时记录告警而非静默跳过。首次连接可能出现一次性的证书提示。
 - **「一键修复」现在仅在子会话模式下禁用 TermWrap**（或勾选「同时禁用 TermWrap」覆选框），不再静默拆解家庭版标准 RDP 用户的多会话解锁层。
 
 ```powershell
-# 可选：双保险，确认 AkiSpace 阻断规则已存在且默认公开规则已删除
-Get-NetFirewallRule | Where-Object {$_.DisplayName -like "*RDP*"} | Format-Table Name, DisplayName, Direction, Action
+# 可选：双保险，确认应用自有的 TCP/UDP 阻断规则已存在
+Get-NetFirewallRule | Where-Object {$_.DisplayName -like "AkiSpace*"} | Format-Table Name, DisplayName, Direction, Action
 ```
 
 > ⚠️ **Windows 更新风险**：虽然 TermWrap 不直接修改 termsrv.dll，但重大更新仍可能影响兼容性。更新后重新运行环境检查即可发现并修复。
@@ -358,7 +361,7 @@ Get-NetFirewallRule | Where-Object {$_.DisplayName -like "*RDP*"} | Format-Table
 | 鼠标转发 | `Input/MouseForwarder.cs` | 累积/方向反转即刷/10ms 批处理/Alt 释放 |
 | 光标管理 | `Input/CursorCapture.cs` | ClipCursor + ShowCursor(false) 配对恢复 |
 | 提权启动 | `Services/ProcessLauncher.cs` | Task Scheduler COM (TASK_RUN_USE_SESSION_ID) |
-| 环境检查 | `Services/EnvironmentVerifier.cs` | 10 项前置条件检测/修复 |
+| 环境检查 | `Services/EnvironmentVerifier.cs` | 11 项前置条件检测/修复 |
 
 ---
 
@@ -376,7 +379,7 @@ Get-NetFirewallRule | Where-Object {$_.DisplayName -like "*RDP*"} | Format-Table
 
 ```
 AkiSpace.slnx
-src/AkiSpace/          主程序 (WPF + WinForms interop, net8.0-windows)
+src/AkiSpace/          主程序 (WPF + WinForms interop, net10.0-windows)
   Native/              P/Invoke + COM 接口
   Services/            会话管理/设置/环境检查/进程启动
   Ipc/                 命名管道协议

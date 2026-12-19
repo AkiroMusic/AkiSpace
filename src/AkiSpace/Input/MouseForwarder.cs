@@ -41,6 +41,7 @@ public sealed class MouseForwarder : IDisposable
     // goes nowhere, cycling release/re-capture around a dead pipe.
     private bool _agentInputBlocked;
     private PipeConnection? _primaryConnection;
+    private OutboundBatchQueue? _sender;
     private System.Threading.Timer? _pollTimer;
     private int _disposed;
 
@@ -117,6 +118,10 @@ public sealed class MouseForwarder : IDisposable
     /// </summary>
     public void SetGameMouseModeEnabled(bool enabled)
     {
+        IDisposable? subscriptionToDispose = null;
+        System.Threading.Timer? timerToDispose = null;
+        var releaseCursor = false;
+
         lock (_gate)
         {
             if (_disposed != 0) return;
@@ -139,41 +144,51 @@ public sealed class MouseForwarder : IDisposable
             }
             else
             {
-                DisableCoreLocked();
+                subscriptionToDispose = _subscription;
+                timerToDispose = _pollTimer;
+                DetachLocked();
+                releaseCursor = true;
             }
         }
+
+        // Stop/join the raw-input thread and dispose the timer OUTSIDE the lock:
+        // the monitor's handler takes this same lock per mouse event, so joining
+        // while holding it would stall for the full join timeout.
+        subscriptionToDispose?.Dispose();
+        timerToDispose?.Dispose();
+        if (releaseCursor) _cursorCapture.Release();
     }
 
-    /// <summary>Stops consuming and releases the cursor. Runs under <see cref="_gate"/>;
-    /// does NOT check <see cref="_disposed"/> (Dispose calls this after setting it —
-    /// an early return here would leak the subscription, timer and pipe server).</summary>
-    private void DisableCoreLocked()
+    /// <summary>Drops the subscription/timer references and in-flight accumulation.</summary>
+    private void DetachLocked()
     {
-        _subscription?.Dispose();
         _subscription = null;
-        _pollTimer?.Dispose();
         _pollTimer = null;
         _forwardingActive = false;
         _accumulatedX = _accumulatedY = 0;
         _accumulationStartedAt = 0;
-        _cursorCapture.Release();
-
-        // Keep the pipe server listening so the agent survives toggles; the listener
-        // handle is idle while the feature is off.
     }
 
     public void Dispose()
     {
+        IDisposable? subscription;
+        System.Threading.Timer? timer;
+        OutboundBatchQueue? sender;
         lock (_gate)
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-            // DisableCoreLocked deliberately does not check _disposed — this is the
-            // path that must actually tear everything down (an early return would
-            // leak the subscription, poll timer and pipe server).
-            DisableCoreLocked();
+            subscription = _subscription;
+            timer = _pollTimer;
+            sender = _sender;
+            _sender = null;
+            DetachLocked();
             _pipeServer.ClientConnected -= OnClientConnected;
-            _cursorCapture.Dispose();
         }
+        subscription?.Dispose();
+        timer?.Dispose();
+        sender?.Dispose();
+        _cursorCapture.Release();
+        _cursorCapture.Dispose();
         // The pipe server's StopAsync is fire-and-forget by design; on process exit
         // the shell watchdog bounds the shutdown either way.
         _ = _pipeServer.StopAsync();
@@ -183,26 +198,37 @@ public sealed class MouseForwarder : IDisposable
 
     private void OnClientConnected(PipeConnection connection)
     {
+        OutboundBatchQueue? previous;
         lock (_gate)
         {
+            previous = _sender;
             _primaryConnection = connection;
             // A fresh verified agent is a clean slate: clear a latched injection
             // failure from the previous session.
             _agentInputBlocked = false;
+            _sender = new OutboundBatchQueue(
+                (payload, ct) => connection.SendAsync(IpcPayloadType.RelativeMouseBatch, payload, ct),
+                ex => _logger.LogWarning(ex, "Mouse batch writer failed"));
         }
+        previous?.Dispose();
+
         _logger.LogInformation("Mouse pipe client connected");
         connection.ResultReceived += result => OnResultReceived(connection, result);
         connection.Disconnected += () =>
         {
+            OutboundBatchQueue? senderToDispose;
             lock (_gate)
             {
                 if (_primaryConnection == connection)
                     _primaryConnection = null;
+                senderToDispose = _sender;
+                _sender = null;
                 // Drop any in-flight accumulation — replaying stale deltas after a
                 // reconnect would teleport the clone cursor.
                 _accumulatedX = _accumulatedY = 0;
                 _accumulationStartedAt = 0;
             }
+            senderToDispose?.Dispose();
             _cursorCapture.Release();
         };
     }
@@ -265,7 +291,8 @@ public sealed class MouseForwarder : IDisposable
     private void FlushLocked()
     {
         if (_accumulatedX == 0 && _accumulatedY == 0) return;
-        if (_primaryConnection == null || !_primaryConnection.IsConnected)
+        var sender = _sender;
+        if (_primaryConnection == null || !_primaryConnection.IsConnected || sender is null)
         {
             if (!_noAgentWarned)
             {
@@ -297,23 +324,14 @@ public sealed class MouseForwarder : IDisposable
         };
         var payload = IpcProtocol.SerializeBatch(batch);
 
-        _ = SendBatchAsync(_primaryConnection, payload);
+        if (!sender.TryEnqueue(payload))
+        {
+            _logger.LogDebug("Mouse batch {Sequence} not queued: writer stopped", batch.FirstSequence);
+        }
 
         _accumulatedX = 0;
         _accumulatedY = 0;
         _accumulationStartedAt = 0;
-    }
-
-    private static async Task SendBatchAsync(PipeConnection connection, byte[] payload)
-    {
-        try
-        {
-            await connection.SendAsync(IpcPayloadType.RelativeMouseBatch, payload).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            // pipe failure handled by Disconnected event
-        }
     }
 
     // ---------------------------------------------------------------- capture state polling
@@ -345,6 +363,11 @@ public sealed class MouseForwarder : IDisposable
             lock (_gate)
             {
                 if (!_gameMouseModeEnabled) return;
+
+                // Re-check the latch under the transition lock: the pre-lock sample
+                // may be stale (an agent result can land between probe and lock),
+                // and re-capturing a cursor whose input is blocked was the bug.
+                if (_agentInputBlocked) shouldForward = false;
 
                 _altPressedMask = altPressed ? 1 : 0;
 

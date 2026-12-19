@@ -143,7 +143,7 @@ public sealed class PipeLifecycleTests
             // would park the replay in Task.Delay for that long). The first batch's
             // group blocks in the hook, nine queue up behind it.
             var received = 0;
-            client.BatchReceived += _ => Interlocked.Increment(ref received);
+            client.BatchReceived += (_, _) => Interlocked.Increment(ref received);
             for (var i = 0; i < 10; i++)
             {
                 var baseTicks = Stopwatch.GetTimestamp();
@@ -186,6 +186,13 @@ public sealed class PipeLifecycleTests
                 "agent never reconnected");
             var conn2 = server.CurrentConnectionForTest;
             Assert.NotNull(conn2);
+            var resultsOnSuccessor = 0L;
+            var staleResultSequence = -1L;
+            conn2!.ResultReceived += r =>
+            {
+                Interlocked.Increment(ref resultsOnSuccessor);
+                if (r.LastSequence < 10) Interlocked.Exchange(ref staleResultSequence, (long)r.LastSequence);
+            };
 
             for (var i = 10; i < 12; i++)
             {
@@ -214,6 +221,10 @@ public sealed class PipeLifecycleTests
             // 1 (frozen group) + 2 (new batches) — the 9 stale batches contributed 0.
             await Task.Delay(300);
             Assert.Equal(3, Volatile.Read(ref injected));
+            // The old connection's result must not ride the successor at all.
+            Assert.Equal(-1, Volatile.Read(ref staleResultSequence));
+            await WaitUntilAsync(() => Volatile.Read(ref resultsOnSuccessor) >= 2, TimeSpan.FromSeconds(5),
+                "results for the new batches never arrived on the successor connection");
 
             runCts.Cancel();
             await runTask.WaitAsync(TimeSpan.FromSeconds(8));

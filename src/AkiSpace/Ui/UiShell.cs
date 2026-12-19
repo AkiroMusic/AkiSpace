@@ -47,6 +47,7 @@ internal sealed class UiShell
             provider.GetRequiredService<ChildSessionManager>(),
             provider.GetRequiredService<EnvironmentVerifier>(),
             provider.GetRequiredService<ProcessLauncher>(),
+            provider.GetRequiredService<SessionResolver>(),
             provider.GetRequiredService<Ipc.PipeServer>(),
             provider.GetRequiredService<Input.MouseForwarder>(),
             defer: action => dispatcher.BeginInvoke(action),

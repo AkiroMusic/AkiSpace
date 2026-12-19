@@ -38,6 +38,10 @@ public partial class SetupWindow : ChromeWindow
     private readonly ChildSessionManager _sessionManager;
     private readonly SettingsService _settingsService;
     private readonly RdpWrapperInstaller _wrapperInstaller;
+    private CancellationTokenSource? _checksCts;
+    private bool _busy;
+    private bool _installInProgress;
+    private bool _closed;
 
     public sealed record CheckRow(string Name, string Status, string Detail, Brush StatusBrush);
 
@@ -59,21 +63,44 @@ public partial class SetupWindow : ChromeWindow
         var verParts = termsrvVer.Split('.');
         LblTermsrvVersion.Text = Loc.F("Env_Termsrv", termsrvVer, verParts.Length > 2 ? verParts[2] : "?");
 
+        Closed += (_, _) =>
+        {
+            _closed = true;
+            _checksCts?.Cancel();
+        };
         _ = RunChecksAsync();
     }
 
     private async System.Threading.Tasks.Task RunChecksAsync()
     {
+        if (_closed || _busy || _installInProgress) return;
+        _busy = true;
+        _checksCts?.Cancel();
+        _checksCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _checksCts = cts;
         try
         {
             RenderPlaceholder();
-            var results = await _verifier.RunAllChecksAsync();
+            var results = await _verifier.RunAllChecksAsync(cts.Token);
+            if (cts.IsCancellationRequested || _closed) return;
             RenderChecks(results);
+        }
+        catch (OperationCanceledException)
+        {
+            // Window closed or a newer check superseded this one.
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Environment check failed");
-            RenderError(ex);
+            if (!cts.IsCancellationRequested && !_closed)
+            {
+                _logger.LogError(ex, "Environment check failed");
+                RenderError(ex);
+            }
+        }
+        finally
+        {
+            _busy = false;
         }
     }
 
@@ -194,14 +221,22 @@ public partial class SetupWindow : ChromeWindow
     /// </summary>
     private async void OnInstallWrapper(object sender, RoutedEventArgs e)
     {
+        if (_installInProgress || _busy || _closed) return;
+        _installInProgress = true;
         BtnInstallWrapper.IsEnabled = false;
         try
         {
             ShowInstallUi(showButton: true, showNote: true, showManual: true, status: Loc.F("Env_InstallDownloading", RdpWrapperInstaller.PinnedVersion));
             var exePath = await _wrapperInstaller.DownloadVerifiedAsync();
+            using var verified = exePath;
             ShowInstallUi(showButton: true, showNote: true, showManual: true, status: Loc.T("Env_InstallUac"));
 
-            var process = Process.Start(RdpWrapperInstaller.BuildInstallStartInfo(exePath));
+            // Re-hash immediately before elevation while the write/delete-denying
+            // handle is still held.
+            if (!verified.StillValid())
+                throw new InvalidOperationException("installer bytes changed after verification");
+
+            var process = Process.Start(RdpWrapperInstaller.BuildInstallStartInfo(verified.Path));
             if (process is null)
                 throw new InvalidOperationException("installer process could not be started");
             await process.WaitForExitAsync();
@@ -214,6 +249,7 @@ public partial class SetupWindow : ChromeWindow
             }
 
             ShowInstallUi(showButton: false, showNote: true, showManual: false, status: Loc.T("Env_InstallDone"));
+            _installInProgress = false;
             await RunChecksAsync();
         }
         catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 1223)
@@ -227,6 +263,7 @@ public partial class SetupWindow : ChromeWindow
         }
         finally
         {
+            _installInProgress = false;
             BtnInstallWrapper.IsEnabled = true;
         }
     }
@@ -237,7 +274,11 @@ public partial class SetupWindow : ChromeWindow
     private static Brush ThemeBrush(string key) =>
         Application.Current.TryFindResource(key) as Brush ?? Brushes.Transparent;
 
-    private async void OnRecheck(object sender, RoutedEventArgs e) => await RunChecksAsync();
+    private async void OnRecheck(object sender, RoutedEventArgs e)
+    {
+        if (_installInProgress) return;
+        await RunChecksAsync();
+    }
 
     private void OnClose(object sender, RoutedEventArgs e) => Close();
 

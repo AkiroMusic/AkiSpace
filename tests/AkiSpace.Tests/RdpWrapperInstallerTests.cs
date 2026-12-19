@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using AkiSpace.Services;
 using Xunit;
 
@@ -60,5 +61,43 @@ public sealed class RdpWrapperInstallerTests
     {
         // Reads the real registry — must be a plain bool either way.
         _ = RdpWrapperInstaller.IsWrapperHookInstalled();
+    }
+
+    [Fact]
+    public void VerifiedInstaller_HoldsBytes_AndRejectsTampering()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "akispace-installer-" + Guid.NewGuid().ToString("N") + ".bin");
+        File.WriteAllBytes(path, new byte[] { 1, 2, 3, 4, 5 });
+        var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+        try
+        {
+            using var verified = RdpWrapperInstaller.OpenVerified(path, hash);
+            Assert.NotNull(verified);
+            Assert.True(verified!.StillValid());
+
+            // The held read handle denies write/delete sharing, so a same-user
+            // process cannot swap the verified bytes before elevation.
+            Assert.ThrowsAny<IOException>(() => File.WriteAllBytes(path, new byte[] { 9 }));
+            Assert.True(verified.StillValid());
+        }
+        finally
+        {
+            try { File.Delete(path); } catch { }
+        }
+    }
+
+    [Fact]
+    public void VerifiedInstaller_RejectsWrongHash()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "akispace-installer-" + Guid.NewGuid().ToString("N") + ".bin");
+        File.WriteAllBytes(path, new byte[] { 1, 2, 3 });
+        try
+        {
+            Assert.Null(RdpWrapperInstaller.OpenVerified(path, new string('0', 64)));
+        }
+        finally
+        {
+            try { File.Delete(path); } catch { }
+        }
     }
 }

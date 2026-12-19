@@ -9,6 +9,47 @@ using AkiSpace.Services;
 
 var failures = 0;
 
+// Modes are explicit. The DEFAULT is pure and isolated: no real settings file,
+// no registry/service probes, no UI, no E2E. System probes are read-only;
+// mutations remain behind AKISPACE_SELFTEST_ALLOW_FIXES=1 on a disposable machine.
+var runProbes = false;
+var runUi = false;
+var runE2e = false;
+foreach (var arg in args)
+{
+    switch (arg)
+    {
+        case "--pure":
+            break;
+        case "--probe-system":
+            runProbes = true;
+            break;
+        case "--ui-smoke":
+            runUi = true;
+            break;
+        case "--e2e":
+            runE2e = true;
+            runProbes = true;
+            break;
+        case "--all":
+            runProbes = true;
+            runUi = true;
+            runE2e = true;
+            break;
+        default:
+            Console.Error.WriteLine($"Unknown option: {arg}");
+            Console.Error.WriteLine("Usage: AkiSpace.SelfTest [--pure] [--probe-system] [--ui-smoke] [--e2e] [--all]");
+            return 2;
+    }
+}
+
+string NewTempDir(string prefix)
+{
+    var dir = Path.Combine(Path.GetTempPath(), prefix + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(dir);
+    return dir;
+}
+
 void Check(string name, bool pass, string? detail = null)
 {
     Console.WriteLine($"[{(pass ? "PASS" : "FAIL")}] {name}" + (detail == null ? "" : $" — {detail}"));
@@ -103,7 +144,8 @@ void Check(string name, bool pass, string? detail = null)
     Check("RAWINPUT struct size", rawSize == 48, $"got {rawSize}");
 }
 
-// ---- 6. ChildSessionManager read-only checks on THIS machine ----
+// ---- 6. ChildSessionManager read-only checks (explicit --probe-system / --all) ----
+if (runProbes)
 {
     var mgr = new ChildSessionManager(Microsoft.Extensions.Logging.Abstractions.NullLogger<ChildSessionManager>.Instance);
     var enabled = mgr.IsChildSessionsEnabled();
@@ -114,23 +156,43 @@ void Check(string name, bool pass, string? detail = null)
     var listener = mgr.IsRdpListenerActive();
 
     Console.WriteLine($"[INFO] ChildSessionsEnabled={enabled}, ChildSessionId={sid?.ToString() ?? "none"}, RdpWrapper={wrapper}, Port={port}, termsrv={termsrv}, Listener={listener}");
-    Check("termsrv version parsed", termsrv != "unknown", termsrv);
+    // Informational on machines where the version cannot be read; not a pure-test failure.
+    Console.WriteLine(termsrv != "unknown"
+        ? "[PASS] termsrv version parsed"
+        : "[INFO] termsrv version unavailable on this machine");
+}
+else
+{
+    Console.WriteLine("[SKIP] system probes: pass --probe-system (read-only) on a Windows desktop");
 }
 
-// ---- 7. EnvironmentVerifier read-only checks ----
+// ---- 7. EnvironmentVerifier read-only checks (isolated settings) ----
+if (runProbes)
 {
-    var mgr = new ChildSessionManager(Microsoft.Extensions.Logging.Abstractions.NullLogger<ChildSessionManager>.Instance);
-    var envSettings = new AkiSpace.Services.SettingsService(Microsoft.Extensions.Logging.Abstractions.NullLogger<AkiSpace.Services.SettingsService>.Instance);
-    var verifier = new EnvironmentVerifier(Microsoft.Extensions.Logging.Abstractions.NullLogger<EnvironmentVerifier>.Instance, mgr, envSettings);
-    var checks = verifier.RunAllChecks();
-    Check("EnvVerifier ran all 11 checks", checks.Count == 11, $"got {checks.Count}");
-    foreach (var c in checks)
+    var envDir = NewTempDir("AkiSpaceSelfTest_env_");
+    try
     {
-        Console.WriteLine($"[ENV] {c.Name}: {(c.Pass ? "PASS" : "FAIL")} — {c.Detail}");
+        var mgr = new ChildSessionManager(Microsoft.Extensions.Logging.Abstractions.NullLogger<ChildSessionManager>.Instance);
+        var envSettings = new AkiSpace.Services.SettingsService(
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<AkiSpace.Services.SettingsService>.Instance, envDir);
+        var verifier = new EnvironmentVerifier(Microsoft.Extensions.Logging.Abstractions.NullLogger<EnvironmentVerifier>.Instance, mgr, envSettings);
+        var checks = verifier.RunAllChecks();
+        Check("EnvVerifier ran all 11 checks", checks.Count == 11, $"got {checks.Count}");
+        foreach (var c in checks)
+        {
+            Console.WriteLine($"[ENV] {c.Name}: {(c.Pass ? "PASS" : "FAIL")} — {c.Detail}");
+        }
+        var rdpCheck = checks.First(c => c.Id == "RdpEnabled");
+        Console.WriteLine($"[INFO] Machine RDP state: {(rdpCheck.Pass ? "enabled" : "disabled")}");
     }
-    // On this machine RDP is NOT enabled (Home default) — expect fDenyTSConnections check to FAIL
-    var rdpCheck = checks.First(c => c.Id == "RdpEnabled");
-    Console.WriteLine($"[INFO] Machine RDP state: {(rdpCheck.Pass ? "enabled" : "disabled (expected on Home default)")}");
+    finally
+    {
+        try { Directory.Delete(envDir, true); } catch { }
+    }
+}
+else
+{
+    Console.WriteLine("[SKIP] environment checks: pass --probe-system");
 }
 
 // ---- 8. UI smoke test: SetupWindow renders + runs checks (WPF) ----
@@ -138,9 +200,9 @@ void Check(string name, bool pass, string? detail = null)
 // dispatcher frame pumping the async checks, captures the window content, closes.
 // SKIP: requires an interactive desktop session (not a service/headless context).
 {
-    if (!Environment.UserInteractive || Environment.GetEnvironmentVariable("CI") == "true")
+    if (!runUi || !Environment.UserInteractive || Environment.GetEnvironmentVariable("CI") == "true")
     {
-        Console.WriteLine("[SKIP] UI smoke test: non-interactive session");
+        Console.WriteLine("[SKIP] UI smoke test: pass --ui-smoke on an interactive desktop");
     }
     else
     {
@@ -148,10 +210,12 @@ void Check(string name, bool pass, string? detail = null)
         Exception? uiError = null;
         var uiThread = new Thread(() =>
         {
+            var uiDir = NewTempDir("AkiSpaceSelfTest_ui_");
             try
             {
                 var mgr = new ChildSessionManager(Microsoft.Extensions.Logging.Abstractions.NullLogger<ChildSessionManager>.Instance);
-                var envSettings2 = new AkiSpace.Services.SettingsService(Microsoft.Extensions.Logging.Abstractions.NullLogger<AkiSpace.Services.SettingsService>.Instance);
+                var envSettings2 = new AkiSpace.Services.SettingsService(
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<AkiSpace.Services.SettingsService>.Instance, uiDir);
                 var verifier = new EnvironmentVerifier(Microsoft.Extensions.Logging.Abstractions.NullLogger<EnvironmentVerifier>.Instance, mgr, envSettings2);
 
                 var app = new System.Windows.Application { ShutdownMode = System.Windows.ShutdownMode.OnExplicitShutdown };
@@ -201,6 +265,10 @@ void Check(string name, bool pass, string? detail = null)
             {
                 uiError = ex;
             }
+            finally
+            {
+                try { Directory.Delete(uiDir, true); } catch { }
+            }
         });
         uiThread.SetApartmentState(ApartmentState.STA);
         uiThread.Start();
@@ -232,7 +300,8 @@ void Check(string name, bool pass, string? detail = null)
     // ordinary SelfTest invocation. AKISPACE_SELFTEST_ALLOW_E2E=1 is the explicit opt-in.
     var mgrCheck = new AkiSpace.Services.ChildSessionManager(
         Microsoft.Extensions.Logging.Abstractions.NullLogger<AkiSpace.Services.ChildSessionManager>.Instance);
-    var canRunE2E = Environment.UserInteractive
+    var canRunE2E = runE2e
+        && Environment.UserInteractive
         && Environment.GetEnvironmentVariable("CI") != "true"
         && Environment.GetEnvironmentVariable("AKISPACE_SELFTEST_ALLOW_E2E") == "1"
         && mgrCheck.IsRdpListenerActive()
@@ -270,12 +339,12 @@ void Check(string name, bool pass, string? detail = null)
 
             var loginTcs = new System.Threading.Tasks.TaskCompletionSource<bool>();
             var failTcs = new System.Threading.Tasks.TaskCompletionSource<string>();
-            host.LoginCompleted += () =>
+            host.LoginCompleted += _ =>
             {
                 Console.WriteLine("[E2E] >>> LoginCompleted fired <<<");
                 loginTcs.TrySetResult(true);
             };
-            host.ConnectionFailed += reason =>
+            host.ConnectionFailed += (_, reason) =>
             {
                 Console.WriteLine($"[E2E] >>> ConnectionFailed: {reason} <<<");
                 failTcs.TrySetResult(reason);
@@ -383,11 +452,12 @@ void _Wave5Tests()
         var onDisk = File.ReadAllText(Path.Combine(dir, "settings.json"));
         Check("Settings.json ClonePassword is DPAPI-encrypted on disk",
             onDisk.Contains(AkiSpace.Services.SettingsProtection.Prefix),
-            $"on-disk content: {onDisk[..Math.Min(120, onDisk.Length)]}...");
+            "stored value is wrapped (contents intentionally not printed)");
         // After reload, the password should round-trip back to the plaintext value.
         var svc2 = new AkiSpace.Services.SettingsService(nullLog, dir);
-        Check("Settings ClonePassword round-trips via DPAPI", svc2.Current.ClonePassword == fixturePassword,
-            $"got {svc2.Current.ClonePassword}");
+        Check("Settings ClonePassword round-trips via DPAPI",
+            svc2.Current.ClonePassword == fixturePassword,
+            "generated fixture round-tripped (value intentionally not printed)");
         Directory.Delete(dir, true);
     }
 
