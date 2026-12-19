@@ -67,7 +67,7 @@ public sealed class AppSettings
 /// <summary>Global hotkey to toggle connect/disconnect (Ctrl+Shift+D).</summary>
     public bool EnableGlobalHotkey { get; set; } = true;
 
-    /// <summary>Current theme (dark, light, sepia, forest, ocean, lavender).</summary>
+    /// <summary>Current theme (dark, amber, mint, pearl).</summary>
     public string Theme { get; set; } = "dark";
 
     /// <summary>UI language: "en" (default) or "zh".</summary>
@@ -100,12 +100,28 @@ public sealed class SettingsService
     private readonly string _filePath;
     private readonly ILogger<SettingsService> _logger;
     private AppSettings _settings;
+    // Set when the on-disk credential is encrypted for another user/machine or is
+    // corrupt. The ciphertext is preserved on disk until the user explicitly
+    // replaces/clears it, but it is NEVER handed to RDP as a password.
+    private string? _unreadablePasswordBlob;
 
     public SettingsService(ILogger<SettingsService> logger)
-        : this(logger, Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "AkiSpace"))
+        : this(logger, ResolveDefaultDirectory())
     {
+    }
+
+    /// <summary>
+    /// Settings root resolution. AKISPACE_SETTINGS_DIR supports isolated test and
+    /// portable runs; normal launches use %APPDATA%\AkiSpace.
+    /// </summary>
+    private static string ResolveDefaultDirectory()
+    {
+        var overridden = Environment.GetEnvironmentVariable("AKISPACE_SETTINGS_DIR");
+        return !string.IsNullOrWhiteSpace(overridden)
+            ? overridden
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "AkiSpace");
     }
 
     /// <summary>Test seam: construct with an explicit base directory.</summary>
@@ -133,15 +149,22 @@ public sealed class SettingsService
     /// memory untouched instead of a memory-ahead-of-disk half-commit, and callers
     /// can safely retry.
     /// </summary>
-    public void Update(Action<AppSettings> mutate)
+    public void Update(Action<AppSettings> mutate, bool clearClonePassword = false)
     {
         AppSettings committed;
         lock (_gate)
         {
             var clone = Clone(_settings);
             mutate(clone);
+            if (clearClonePassword)
+            {
+                clone.ClonePassword = string.Empty;
+                _unreadablePasswordBlob = null;
+            }
             Sanitize(clone);
             SaveCore(clone);
+            if (!string.IsNullOrEmpty(clone.ClonePassword))
+                _unreadablePasswordBlob = null;
             _settings = clone;
             committed = clone;
         }
@@ -169,22 +192,24 @@ public sealed class SettingsService
             var json = File.ReadAllText(_filePath);
             var loaded = JsonSerializer.Deserialize<AppSettings>(json, JsonOptions) ?? new AppSettings();
 
-            // Migrate any plaintext password found on disk (older format) so the
-            // very next Save upgrades it to DPAPI-protected at rest.
-            if (!string.IsNullOrEmpty(loaded.ClonePassword)
-                && !loaded.ClonePassword.StartsWith(SettingsProtection.Prefix, StringComparison.Ordinal))
+            var storedPassword = loaded.ClonePassword;
+            var decoded = SettingsProtection.Decode(storedPassword);
+            if (decoded.Status == SettingsProtection.PasswordStatus.PlaintextLegacy)
             {
                 _logger.LogInformation("Upgrading settings.json ClonePassword to DPAPI protection");
             }
-            Sanitize(loaded);
-            loaded.ClonePassword = SettingsProtection.Unprotect(loaded.ClonePassword);
-            if (!string.IsNullOrEmpty(loaded.ClonePassword)
-                && loaded.ClonePassword.StartsWith(SettingsProtection.Prefix, StringComparison.Ordinal))
+            else if (decoded.Status == SettingsProtection.PasswordStatus.Unavailable)
             {
+                // Keep the ciphertext on disk, but never use it as a password. The
+                // next Standard-RDP connect prompts for a fresh value.
+                _unreadablePasswordBlob = storedPassword;
                 _logger.LogWarning(
-                    "ClonePassword DPAPI decryption failed (key was created on a different user/machine); " +
-                    "using literal fallback. Please re-enter the clone password in Settings.");
+                    "ClonePassword DPAPI decryption failed (key created on a different user/machine or blob corrupt); " +
+                    "the credential is unavailable and will be re-prompted");
             }
+
+            Sanitize(loaded);
+            loaded.ClonePassword = decoded.Value;
             return loaded;
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
@@ -214,6 +239,13 @@ public sealed class SettingsService
         {
             toPersist = Clone(settings);
             toPersist.ClonePassword = SettingsProtection.Protect(settings.ClonePassword);
+        }
+        else if (string.IsNullOrEmpty(settings.ClonePassword) && _unreadablePasswordBlob is not null)
+        {
+            // Preserve the unreadable blob on disk: saving an unrelated setting must
+            // not silently destroy the only ciphertext the user could still inspect.
+            toPersist = Clone(settings);
+            toPersist.ClonePassword = _unreadablePasswordBlob;
         }
 
         var tmpPath = _filePath + ".tmp";

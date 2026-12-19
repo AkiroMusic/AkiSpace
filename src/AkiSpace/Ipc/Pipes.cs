@@ -35,6 +35,7 @@ public sealed class PipeServer : IAsyncDisposable, IDisposable
 {
     private readonly ILogger<PipeServer> _logger;
     private readonly object _lifecycleGate = new();
+    private readonly SemaphoreSlim _reconfigureGate = new(1, 1);
     private CancellationTokenSource? _cts;
     private Task? _listenTask;
     private int _generation;
@@ -82,6 +83,32 @@ public sealed class PipeServer : IAsyncDisposable, IDisposable
 
     /// <summary>Sets the expected handshake nonce. Must be called before Start().</summary>
     public void SetNonce(byte[] nonce) => _expectedNonce = nonce;
+
+    /// <summary>
+    /// Atomically replaces the launch grant (nonce + optional clone SID) and
+    /// revokes the current connection/listener generation. An already-authenticated
+    /// agent keeps the single pipe instance until its read loop ends, so merely
+    /// updating the nonce would let a STALE agent block every new agent forever.
+    /// This stops the listener (which cancels the active read loop), waits for the
+    /// handle to be released, then starts a fresh generation with the new grant.
+    /// </summary>
+    public async Task ReconfigureAsync(
+        byte[] nonce, SecurityIdentifier? allowedClientSid, CancellationToken ct = default)
+    {
+        if (nonce is not { Length: 32 }) throw new ArgumentException("nonce must be 32 bytes", nameof(nonce));
+        await _reconfigureGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await StopAsync().ConfigureAwait(false);
+            _expectedNonce = nonce;
+            _allowedClientSid = allowedClientSid;
+            Start();
+        }
+        finally
+        {
+            _reconfigureGate.Release();
+        }
+    }
 
     /// <summary>Starts listening for a single child-session connection.</summary>
     public void Start()
@@ -415,7 +442,7 @@ public sealed class PipeClient : IAsyncDisposable, IDisposable
     }
 
     /// <summary>Raised when a batch frame arrives from the primary.</summary>
-    public event Action<RelativeMouseBatch>? BatchReceived;
+    public event Action<PipeConnection, RelativeMouseBatch>? BatchReceived;
 
     /// <summary>Raised when a result frame arrives from the child.</summary>
     public event Action<RelativeMouseResult>? ResultReceived;
@@ -512,10 +539,11 @@ public sealed class PipeClient : IAsyncDisposable, IDisposable
 
                     _connection = new PipeConnection(stream, _logger);
                     stream = null; // ownership transferred to the connection
-                    _connection.BatchReceived += b => BatchReceived?.Invoke(b);
-                    _connection.ResultReceived += r => ResultReceived?.Invoke(r);
-                    _connection.Disconnected += () => ConnectionLost?.Invoke();
-                    _ = _connection.RunAsync(_cts.Token);
+                    var current = _connection;
+                    current.BatchReceived += b => BatchReceived?.Invoke(current, b);
+                    current.ResultReceived += r => ResultReceived?.Invoke(r);
+                    current.Disconnected += () => ConnectionLost?.Invoke();
+                    _ = current.RunAsync(_cts.Token);
                     return true;
                 }
                 catch (OperationCanceledException)
@@ -614,6 +642,12 @@ public sealed class PipeConnection : IAsyncDisposable
     private readonly Stream _stream;
     private readonly ILogger _logger;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
+    // A connection-scoped lifetime: cancelled on EOF/revoke/dispose. Consumers
+    // bind replay and result writes to it so work admitted for this pipe cannot
+    // continue on a successor after a reconnect.
+    private readonly CancellationTokenSource _lifetime = new();
+    private readonly object _disposeGate = new();
+    private Task? _disposeTask;
     // Two INDEPENDENT states — the old single _disposed flag made a natural EOF
     // leak the stream: RunAsync's finally set the flag, then DisposeAsync saw it
     // set and early-returned without releasing the stream. With a server-side
@@ -630,6 +664,9 @@ public sealed class PipeConnection : IAsyncDisposable
 
     public bool IsConnected => Volatile.Read(ref _connectionEnded) == 0;
 
+    /// <summary>Cancelled when this connection ends or is revoked. Never reused.</summary>
+    public CancellationToken LifetimeToken => _lifetime.Token;
+
     /// <summary>Test seam: whether the underlying stream has been released.</summary>
     internal bool IsStreamReleased => Volatile.Read(ref _streamDisposed) != 0;
 
@@ -638,13 +675,28 @@ public sealed class PipeConnection : IAsyncDisposable
     public event Action<string>? ControlMessageReceived;
     public event Action? Disconnected;
 
-    /// <summary>Releases the stream exactly once, from whichever path gets there first.</summary>
-    private async Task DisposeStreamOnceAsync()
+    /// <summary>
+    /// Releases the stream exactly once. Concurrent callers await the SAME
+    /// completion instead of returning while the first caller is still disposing.
+    /// </summary>
+    private Task DisposeStreamOnceAsync()
     {
-        if (Interlocked.Exchange(ref _streamDisposed, 1) != 0) return;
+        lock (_disposeGate)
+        {
+            return _disposeTask ??= DisposeStreamCoreAsync();
+        }
+    }
+
+    private async Task DisposeStreamCoreAsync()
+    {
+        Volatile.Write(ref _streamDisposed, 1);
         try { await _stream.DisposeAsync().ConfigureAwait(false); }
         catch { /* already dead */ }
     }
+
+    /// <summary>Sends a replay result on THIS connection (never a successor's).</summary>
+    public Task SendResultAsync(RelativeMouseResult result, CancellationToken ct = default) =>
+        SendAsync(IpcPayloadType.RelativeMouseResult, IpcProtocol.SerializeResult(result), ct);
 
     public async Task RunAsync(CancellationToken ct = default)
     {
@@ -688,6 +740,7 @@ public sealed class PipeConnection : IAsyncDisposable
             // the OS pipe handle — with maxNumberOfServerInstances=1 a leaked
             // instance blocks the next listener.
             Volatile.Write(ref _connectionEnded, 1);
+            try { _lifetime.Cancel(); } catch (ObjectDisposedException) { }
             await DisposeStreamOnceAsync().ConfigureAwait(false);
             Disconnected?.Invoke();
         }
@@ -695,10 +748,11 @@ public sealed class PipeConnection : IAsyncDisposable
 
     public async Task SendAsync(IpcPayloadType type, ReadOnlyMemory<byte> payload, CancellationToken ct = default)
     {
-        await _writeGate.WaitAsync(ct).ConfigureAwait(false);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, _lifetime.Token);
+        await _writeGate.WaitAsync(linked.Token).ConfigureAwait(false);
         try
         {
-            await IpcProtocol.WriteFrameAsync(_stream, type, payload, ct).ConfigureAwait(false);
+            await IpcProtocol.WriteFrameAsync(_stream, type, payload, linked.Token).ConfigureAwait(false);
         }
         finally
         {
@@ -709,6 +763,7 @@ public sealed class PipeConnection : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         Volatile.Write(ref _connectionEnded, 1);
+        try { _lifetime.Cancel(); } catch (ObjectDisposedException) { }
         await DisposeStreamOnceAsync().ConfigureAwait(false);
         // Deliberately NOT disposing _writeGate: a concurrent SendAsync may be inside
         // WaitAsync, and SemaphoreSlim.Dispose races such waiters into

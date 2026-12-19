@@ -152,9 +152,17 @@ public sealed class ChildSessionManager
     /// Fully asynchronous and cancellable: each connect is bounded by a per-attempt
     /// token, so no task outlives its TcpClient (no orphaned unobserved faults).
     /// </summary>
-    public async Task<bool> IsRdpListenerActiveAsync(CancellationToken ct = default)
+    public async Task<bool> IsRdpListenerActiveAsync(CancellationToken ct = default) =>
+        await IsRdpListenerActiveAsync(ct, GetConfiguredRdpPort()).ConfigureAwait(false);
+
+    /// <summary>
+    /// Probes the exact port the caller will dial. Standard-RDP mode can use a
+    /// settings override, so probing only the OS-configured port would reject a
+    /// valid connection (or validate a port the dial never uses).
+    /// </summary>
+    public async Task<bool> IsRdpListenerActiveAsync(CancellationToken ct, int port)
     {
-        var port = GetConfiguredRdpPort();
+        if (port is <= 0 or > 65535) return false;
         const int maxAttempts = 3;
         for (var attempt = 1; attempt <= maxAttempts; attempt++)
         {

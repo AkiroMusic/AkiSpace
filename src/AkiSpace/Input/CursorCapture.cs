@@ -28,6 +28,10 @@ public sealed class CursorCapture : IDisposable
     private bool _failureWarned;
     private int _cursorHideCallCount;
     private int _disposed;
+    // Bumped by Release/ReleaseTemporarily. A queued capture that has not started
+    // by then is skipped, so a timed-out/queued capture can never re-hide the
+    // cursor AFTER a release (the old code executed every queued op regardless).
+    private long _operationVersion;
 
     public CursorCapture(ILogger<CursorCapture> logger)
     {
@@ -45,24 +49,42 @@ public sealed class CursorCapture : IDisposable
         get { lock (_gate) return _isCapturing; }
     }
 
-    /// <summary>Runs an operation on the cursor-owner thread and waits for it.</summary>
-    private void RunOnOwner(Action op)
+    /// <summary>
+    /// Runs an operation on the cursor-owner thread and waits for it. The returned
+    /// bool is false when the operation was skipped (disposed, invalidated by a
+    /// later release, or not completed within the wait bound). Completion uses a
+    /// Task, so a timed-out caller never disposes state the owner still uses.
+    /// </summary>
+    private bool RunOnOwner(Func<bool> op, bool invalidatePending = false)
     {
-        if (Volatile.Read(ref _disposed) != 0) return;
-        var done = new ManualResetEventSlim(false);
+        if (Volatile.Read(ref _disposed) != 0) return false;
+        if (invalidatePending) Interlocked.Increment(ref _operationVersion);
+        var version = Volatile.Read(ref _operationVersion);
+        var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
             _ops.Add(() =>
             {
-                try { op(); }
-                finally { done.Set(); }
+                if (Volatile.Read(ref _operationVersion) != version)
+                {
+                    completion.TrySetResult(false);
+                    return;
+                }
+                try { completion.TrySetResult(op()); }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Cursor operation failed");
+                    completion.TrySetResult(false);
+                }
             });
-            done.Wait(TimeSpan.FromSeconds(2));
         }
-        finally
+        catch (InvalidOperationException)
         {
-            done.Dispose();
+            return false; // collection completed (dispose)
         }
+
+        completion.Task.Wait(TimeSpan.FromSeconds(2));
+        return completion.Task.Status == TaskStatus.RanToCompletion && completion.Task.Result;
     }
 
     private void OpLoop()
@@ -94,9 +116,7 @@ public sealed class CursorCapture : IDisposable
     public bool Capture(User32.RECT bounds)
     {
         if (Volatile.Read(ref _disposed) != 0) return false;
-        var result = false;
-        RunOnOwner(() => result = CaptureCore(bounds));
-        return result;
+        return RunOnOwner(() => CaptureCore(bounds));
     }
 
     private bool CaptureCore(User32.RECT bounds)
@@ -161,7 +181,8 @@ public sealed class CursorCapture : IDisposable
     /// Temporarily releases the clip + restores cursor visibility (Alt key pressed),
     /// and moves the cursor to the center of the capture bounds.
     /// </summary>
-    public void ReleaseTemporarily() => RunOnOwner(ReleaseTemporarilyCore);
+    public void ReleaseTemporarily() =>
+        RunOnOwner(() => { ReleaseTemporarilyCore(); return true; }, invalidatePending: true);
 
     private void ReleaseTemporarilyCore()
     {
@@ -182,7 +203,8 @@ public sealed class CursorCapture : IDisposable
     }
 
     /// <summary>Fully releases the clip and restores cursor visibility.</summary>
-    public void Release() => RunOnOwner(ReleaseCore);
+    public void Release() =>
+        RunOnOwner(() => { ReleaseCore(); return true; }, invalidatePending: true);
 
     private void ReleaseCore()
     {

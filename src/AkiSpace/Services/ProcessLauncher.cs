@@ -4,12 +4,28 @@ using Microsoft.Extensions.Logging;
 
 namespace AkiSpace.Services;
 
+/// <summary>Observed launch outcome. Pending is NOT failure: the task was accepted but
+/// had not reached Running/0 within the observation window.</summary>
+public enum LaunchStatus
+{
+    Started,
+    Pending,
+    Failed,
+}
+
+public sealed record LaunchResult(LaunchStatus Status, string TaskName, string? Error = null)
+{
+    public bool Started => Status == LaunchStatus.Started;
+    public bool Accepted => Status != LaunchStatus.Failed;
+}
+
 /// <summary>
 /// Launches processes inside the child session with elevation using Windows
 /// Task Scheduler COM automation (dynamic dispatch via ProgID "Schedule.Service") —
 /// the BetterGI-proven technique. Creates a temporary scheduled task, runs it
-/// with TASK_RUN_USE_SESSION_ID targeting the child session, waits for the task
-/// to reach the Running state, then deletes the task.
+/// with TASK_RUN_USE_SESSION_ID targeting the child session, waits for evidence
+/// of execution, then deletes the task. A Pending task is cleaned up later by a
+/// bounded background sweeper rather than deleted out from under a slow start.
 /// </summary>
 public sealed class ProcessLauncher
 {
@@ -28,17 +44,22 @@ public sealed class ProcessLauncher
         _logger = logger;
     }
 
+    /// <summary>How long to observe a queued task for execution evidence before Pending.</summary>
+    public TimeSpan ObservationWindow { get; set; } = TimeSpan.FromSeconds(2);
+
+    /// <summary>How long a Pending task may remain registered before the sweeper removes it.</summary>
+    public TimeSpan PendingCleanupDelay { get; set; } = TimeSpan.FromSeconds(30);
+
     /// <summary>
     /// Launches <paramref name="exePath"/> inside the child session with admin rights.
-    /// Returns true on success (task created, run requested, task observed running).
     /// <para>
     /// <paramref name="arguments"/> is stored on the task's exec action verbatim; it is
     /// the CALLER's responsibility to quote embedded paths/args correctly. The shipped
     /// call sites pass well-formed input (a quoted file path, and a quoted GUID-named
-    /// nonce file path), so no escaping is attempted here.
+    /// descriptor path), so no escaping is attempted here.
     /// </para>
     /// </summary>
-    public bool LaunchInChildSession(string exePath, uint sessionId, string? arguments = null)
+    public LaunchResult LaunchInChildSession(string exePath, uint sessionId, string? arguments = null)
     {
         if (string.IsNullOrWhiteSpace(exePath))
             throw new ArgumentException("exePath is required", nameof(exePath));
@@ -46,6 +67,7 @@ public sealed class ProcessLauncher
             throw new FileNotFoundException($"Program not found: {exePath}");
 
         var taskName = $"AkiSpace_Launch_{Guid.NewGuid():N}";
+        var keepTaskForSweeper = false;
         try
         {
             dynamic taskService = Activator.CreateInstance(
@@ -61,11 +83,11 @@ public sealed class ProcessLauncher
                 rootFolder = taskService.GetFolder("\\");
                 taskDefinition = taskService.NewTask(0);
 
-                // Principal: run as the interactive user with highest privileges
+                // Principal: run as the interactive user with highest privileges.
+                // The session id passed to RunEx selects the target desktop.
                 taskDefinition.Principal.LogonType = TaskLogonInteractiveToken;
                 taskDefinition.Principal.RunLevel = TaskRunLevelHighest;
 
-                // Action: exec the target program
                 action = taskDefinition.Actions.Create(TaskActionExec);
                 action.Path = exePath;
                 if (!string.IsNullOrWhiteSpace(arguments))
@@ -76,37 +98,36 @@ public sealed class ProcessLauncher
                     TaskCreateOrUpdate, null, null,
                     TaskLogonInteractiveToken, "");
 
-                // Run in the child session
                 registeredTask.RunEx(null, TaskRunUseSessionId, checked((int)sessionId), null);
 
-                // RunEx only REQUESTS the run. Deleting the task immediately can cancel
-                // a launch that hasn't spawned yet, so wait for evidence of execution
-                // before removing it. Two success signals: the transient Running state,
-                // or LastTaskResult==0 (a fast-exiting program already completed —
-                // Waiting only for Running would misreport those as failures). Bounded
-                // so a stuck task can't hang the UI.
-                if (WaitForTaskExecution(registeredTask, TimeSpan.FromSeconds(2)))
+                if (WaitForTaskExecution(registeredTask, ObservationWindow))
                 {
                     _logger.LogInformation("Launched {Exe} in child session {SessionId} (task {Task})",
                         exePath, sessionId, taskName);
-                    return true;
+                    return new LaunchResult(LaunchStatus.Started, taskName);
                 }
 
+                // Accepted but not yet observed. Deleting now can cancel the launch;
+                // a bounded sweeper removes it if it never runs.
+                keepTaskForSweeper = true;
+                ScheduleCleanup(taskName);
                 _logger.LogWarning(
-                    "Task {Task} showed no execution evidence within the wait window; launch may not have started",
-                    taskName);
-                return false;
+                    "Task {Task} accepted but not observed within {Window}; reporting Pending",
+                    taskName, ObservationWindow);
+                return new LaunchResult(LaunchStatus.Pending, taskName);
             }
             finally
             {
-                // Always clean up the temp task, even if RunEx threw.
-                try
+                if (!keepTaskForSweeper)
                 {
-                    rootFolder?.DeleteTask(taskName, 0);
-                }
-                catch (Exception cleanupEx)
-                {
-                    _logger.LogWarning(cleanupEx, "Failed to delete temp task {Task}", taskName);
+                    try
+                    {
+                        rootFolder?.DeleteTask(taskName, 0);
+                    }
+                    catch (Exception cleanupEx)
+                    {
+                        _logger.LogWarning(cleanupEx, "Failed to delete temp task {Task}", taskName);
+                    }
                 }
                 ReleaseComObject(registeredTask);
                 ReleaseComObject(action);
@@ -118,25 +139,48 @@ public sealed class ProcessLauncher
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to launch {Exe} in child session {SessionId}", exePath, sessionId);
-            // The registration path may have failed after creating the task; sweep it
-            // with a fresh connection so a failed launch doesn't leave debris.
+            TryDeleteTask(taskName);
+            return new LaunchResult(LaunchStatus.Failed, taskName, ex.Message);
+        }
+    }
+
+    /// <summary>Removes a pending task after a bounded delay (the app may exit first).</summary>
+    private void ScheduleCleanup(string taskName)
+    {
+        _ = Task.Run(async () =>
+        {
             try
             {
-                dynamic svc = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")!)!;
-                try
-                {
-                    svc.Connect(null, null, null, null);
-                    dynamic folder = svc.GetFolder("\\");
-                    try { folder.DeleteTask(taskName, 0); }
-                    finally { ReleaseComObject(folder); }
-                }
-                finally
-                {
-                    ReleaseComObject(svc);
-                }
+                await Task.Delay(PendingCleanupDelay).ConfigureAwait(false);
+                TryDeleteTask(taskName);
             }
-            catch { /* ignore cleanup failure */ }
-            return false;
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Pending task cleanup failed for {Task}", taskName);
+            }
+        });
+    }
+
+    private void TryDeleteTask(string taskName)
+    {
+        try
+        {
+            dynamic svc = Activator.CreateInstance(Type.GetTypeFromProgID("Schedule.Service")!)!;
+            try
+            {
+                svc.Connect(null, null, null, null);
+                dynamic folder = svc.GetFolder("\\");
+                try { folder.DeleteTask(taskName, 0); }
+                finally { ReleaseComObject(folder); }
+            }
+            finally
+            {
+                ReleaseComObject(svc);
+            }
+        }
+        catch
+        {
+            // Task may have completed and been removed already.
         }
     }
 
@@ -175,7 +219,7 @@ public sealed class ProcessLauncher
     /// <summary>
     /// Launches a program in the current session (useful for testing the launch path).
     /// </summary>
-    public bool LaunchInCurrentSession(string exePath, string? arguments = null)
+    public LaunchResult LaunchInCurrentSession(string exePath, string? arguments = null)
     {
         var sessionId = Process.GetCurrentProcess().SessionId;
         return LaunchInChildSession(exePath, (uint)sessionId, arguments);

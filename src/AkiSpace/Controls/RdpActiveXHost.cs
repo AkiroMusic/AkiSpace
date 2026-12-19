@@ -85,11 +85,20 @@ public sealed class RdpActiveXHost : AxHost
         base.DetachSink();
     }
 
-    /// <summary>Raised when the RDP login completes (child session desktop ready).</summary>
-    public event Action? LoginCompleted;
+    /// <summary>
+    /// Identity stamped by the owner on every attempt. Events echo it back so a
+    /// late callback from a revoked attempt can be ignored instead of mutating
+    /// the current connection's state.
+    /// </summary>
+    [System.ComponentModel.Browsable(false)]
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal long AttemptId { get; set; }
 
-    /// <summary>Raised when the connection fails or is terminated. Argument = reason string.</summary>
-    public event Action<string>? ConnectionFailed;
+    /// <summary>Raised when the RDP login completes (child session desktop ready). Argument = attempt id.</summary>
+    public event Action<long>? LoginCompleted;
+
+    /// <summary>Raised when the connection fails or is terminated. Arguments = attempt id, reason.</summary>
+    public event Action<long, string>? ConnectionFailed;
 
     /// <summary>Raised when the remote requests fullscreen / leaves fullscreen.</summary>
     public event Action? RequestedGoFullScreen;
@@ -106,26 +115,34 @@ public sealed class RdpActiveXHost : AxHost
     public bool IsFullScreen { get; private set; }
 
     /// <summary>Current connection state, read live from the COM object.
-    /// The Connected property is a VARIANT_BOOL (Int16): -1 = true, 0 = false.
+    /// MSTSC's Connected property is a short with 0 = disconnected,
+    /// 1 = connected, 2 = establishing. Mapping any nonzero value to "connected"
+    /// hides an in-flight handshake and defeats the caller's connect timeout.
     /// </summary>
-    public bool GetConnectedState()
+    public RdpConnectionPhase GetConnectionPhase()
     {
         lock (_ocxGate)
         {
             var ocx = GetOcx();
-            if (ocx == null) return false;
+            if (ocx == null) return RdpConnectionPhase.Disconnected;
             try
             {
                 var value = GetComProperty(ocx, "Connected");
-                return ConvertToBool(value);
+                return RdpConnectionState.FromComValue(value);
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Failed to read Connected state");
-                return false;
+                return RdpConnectionPhase.Disconnected;
             }
         }
     }
+
+    /// <summary>True only after the control reports the documented connected phase (1).</summary>
+    public bool GetConnectedState() => GetConnectionPhase() == RdpConnectionPhase.Connected;
+
+    /// <summary>True while the control is negotiating a connection (documented phase 2).</summary>
+    public bool IsEstablishing => GetConnectionPhase() == RdpConnectionPhase.Establishing;
 
     /// <summary>Converts a COM VARIANT_BOOL (Int16) — and related primitive types — to bool.</summary>
     private static bool ConvertToBool(object? value) => value switch
@@ -199,6 +216,11 @@ public sealed class RdpActiveXHost : AxHost
                                 smartSizing, keyboardHookToRemote, audioRedirected,
                                 userName, password, useChildSession, cts));
 
+                        // COM Connect returning TRUE only means the dial was issued.
+                        // Ownership stays with this attempt until a terminal COM event
+                        // (login/disconnect/fatal) or DisconnectSession invalidates it,
+                        // so a second Connect cannot pass the re-entrancy guard while
+                        // the handshake is still negotiating.
                         if (ok) return;
 
                         _logger.LogWarning("Session connect attempt {Attempt}/{Max} failed, retrying", attempt, maxRetries);
@@ -221,10 +243,16 @@ public sealed class RdpActiveXHost : AxHost
                         }
                     }
                 }
+
+                // Retry exhaustion without any terminal COM event: release ownership
+                // so the UI can recover, and surface one terminal failure.
+                _attemptGate.End(generation);
+                ConnectionFailed?.Invoke(AttemptId, "连接尝试已用尽重试次数，未能建立会话");
             }
             finally
             {
-                _attemptGate.End(generation);
+                // No unconditional End here: a successful dial must keep the gate
+                // set until its terminal event arrives (see the comment above).
             }
         });
     }
@@ -492,7 +520,7 @@ public sealed class RdpActiveXHost : AxHost
         catch (Exception ex)
         {
             _logger.LogError(ex, "TryConnectCore failed");
-            ConnectionFailed?.Invoke($"连接失败：{ex.Message}");
+            ConnectionFailed?.Invoke(AttemptId, $"连接失败：{ex.Message}");
             return false;
         }
     }
@@ -505,7 +533,7 @@ public sealed class RdpActiveXHost : AxHost
         try
         {
             var iid = new Guid("2F079C4C-87B2-4AFD-97AB-20CDB43038AE");
-            var hr = System.Runtime.InteropServices.Marshal.QueryInterface(pUnknown, ref iid, out pInterface);
+            var hr = System.Runtime.InteropServices.Marshal.QueryInterface(pUnknown, in iid, out pInterface);
             if (hr != 0)
             {
                 throw new System.Runtime.InteropServices.COMException(
@@ -538,7 +566,7 @@ public sealed class RdpActiveXHost : AxHost
         try
         {
             var client = GetOcx();
-            if (client != null && GetConnectedState())
+            if (client != null && GetConnectionPhase() != RdpConnectionPhase.Disconnected)
             {
                 InvokeComMethod(client, "Disconnect");
                 _logger.LogInformation("RDP session disconnected");
@@ -765,7 +793,7 @@ public sealed class RdpActiveXHost : AxHost
                     _attemptGate.Invalidate();
                     IsConnected = true;
                     _logger.LogInformation("RDP login complete — desktop ready");
-                    LoginCompleted?.Invoke();
+                    LoginCompleted?.Invoke(AttemptId);
                     break;
                 }
             case 4: // OnDisconnected
@@ -845,7 +873,7 @@ public sealed class RdpActiveXHost : AxHost
                     {
                         surfaced += "\n诊断信息：\n" + string.Join("\n", diagnosticLines);
                     }
-                    ConnectionFailed?.Invoke(surfaced);
+                    ConnectionFailed?.Invoke(AttemptId, surfaced);
                     break;
                 }
             case 10: // OnFatalError (correct DispId = 10, was wrongly 6)
@@ -854,7 +882,7 @@ public sealed class RdpActiveXHost : AxHost
                     IsConnected = false;
                     var code = args.Length > 0 ? Convert.ToInt32(args[0]) : -1;
                     _logger.LogError("RDP fatal error {Code}", code);
-                    ConnectionFailed?.Invoke($"RDP 致命错误（代码 {code}）");
+                    ConnectionFailed?.Invoke(AttemptId, $"RDP 致命错误（代码 {code}）");
                     break;
                 }
             case 8: // OnRequestGoFullScreen (correct DispId = 8, was wrongly 13)
@@ -888,7 +916,7 @@ public sealed class RdpActiveXHost : AxHost
                     {
                         _attemptGate.Invalidate();
                         IsConnected = false;
-                        ConnectionFailed?.Invoke($"登录失败（错误代码 {code}）");
+                        ConnectionFailed?.Invoke(AttemptId, $"登录失败（错误代码 {code}）");
                     }
                     break;
                 }
@@ -897,7 +925,7 @@ public sealed class RdpActiveXHost : AxHost
                     _attemptGate.Invalidate();
                     IsConnected = true;
                     _logger.LogInformation("RDP auto-reconnected — desktop ready");
-                    LoginCompleted?.Invoke();
+                    LoginCompleted?.Invoke(AttemptId);
                     break;
                 }
         }
@@ -1062,17 +1090,25 @@ internal sealed class RdpEventSink : RdpCom.IMsTscAxEvents
 /// </summary>
 internal sealed class ConnectAttemptGate
 {
+    private readonly object _sync = new();
     private int _generation;
-    private volatile bool _connecting;
+    private int _owner; // 0 = no attempt, otherwise the owning generation
 
     /// <summary>True while the current attempt is in flight.</summary>
-    public bool IsConnecting => _connecting;
+    public bool IsConnecting
+    {
+        get { lock (_sync) return _owner != 0; }
+    }
 
-    /// <summary>Starts an attempt: sets the flag and returns the attempt's generation.</summary>
+    /// <summary>Starts an attempt: owns the flag and returns the attempt's generation.</summary>
     public int Begin()
     {
-        _connecting = true;
-        return Interlocked.Increment(ref _generation);
+        lock (_sync)
+        {
+            _generation++;
+            _owner = _generation;
+            return _generation;
+        }
     }
 
     /// <summary>
@@ -1082,8 +1118,11 @@ internal sealed class ConnectAttemptGate
     /// </summary>
     public void Invalidate()
     {
-        Interlocked.Increment(ref _generation);
-        _connecting = false;
+        lock (_sync)
+        {
+            _generation++;
+            _owner = 0;
+        }
     }
 
     /// <summary>
@@ -1093,7 +1132,9 @@ internal sealed class ConnectAttemptGate
     /// </summary>
     public void End(int generation)
     {
-        if (Volatile.Read(ref _generation) == generation)
-            _connecting = false;
+        lock (_sync)
+        {
+            if (_owner == generation) _owner = 0;
+        }
     }
 }

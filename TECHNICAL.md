@@ -4,7 +4,7 @@
 
 **技术文档**
 
-Version 0.8.0
+Version 0.9.0
 
 </div>
 
@@ -34,9 +34,10 @@ AkiSpace.exe --fix-env (elevated, console) ────────────�
 ## 2　RDP Viewer Host (`Controls/RdpActiveXHost.cs`)
 
 - The control is created per connect and disposed per teardown; the MSTSC OCX is created by forcing `Handle` (BetterGI's `GetRequiredOcx` pattern) so the underlying window exists before any property write.
+- **The documented `Connected` phases (0 disconnected / 1 connected / 2 establishing) are parsed explicitly**: only phase 1 is "connected"; phase 2 keeps the connect timeout armed. Attempts carry an owner generation; queued connect bodies and terminal events from a revoked attempt are ignored so a late login cannot launch the agent after Disconnect.
 - **Connection is a retry loop on a worker thread** (3 attempts, exponential backoff 1 s / 2 s / 4 s), with each attempt marshalled to the UI (STA) thread through `BeginInvoke`. Every attempt carries **its own CTS as a parameter** into the connect core — a queued delegate never reads the shared `_connectCts` field, so a Disconnect-then-reconnect landing between enqueue and execution cannot bind a stale attempt to the new connection's token and let two connect flows drive the same ActiveX.
 - `ConnectToChildSession` is set through the **extended-properties interface** (`IMsRdpExtendedSettings`), with a read-back log line confirming the control accepted it. A plain-TCP fallback that ignores the property produces the (516) error class of failures; the read-back exists to expose exactly that.
-- Events are consumed from a single sink: `OnLoginComplete` (dispId 3) → connected; `OnDisconnected` (4) → surfaced as failure **unless it follows a user-initiated Disconnect** (5 s suppression window); `OnLogonError` (22) — codes −5/−4/−2/3 are non-terminal prompts and leave state untouched; `OnAutoReconnected` (33) → treated as login.
+- Events are consumed from a single sink: `OnLoginComplete` (dispId 3) → connected; `OnDisconnected` (4) → surfaced as failure **unless the attempt has been revoked** (user-initiated Disconnect, teardown, or a newer connect — judged by attempt identity, not a time window); `OnLogonError` (22) — codes −5/−4/−2/3 are non-terminal prompts and leave state untouched; `OnAutoReconnected` (33) → treated as login.
 - `AuthenticationLevel = 2`: localhost certificate mismatches are logged, never silently skipped.
 
 ## 3　Connection Orchestration (`App/ConnectionController.cs`)
@@ -44,7 +45,7 @@ AkiSpace.exe --fix-env (elevated, console) ────────────�
 The controller owns the connect state machine and emits immutable `ConnectUiState` snapshots; the window only renders them.
 
 - Status lines are stored as **localization keys + format args + a semantic level** (`Idle / InFlight / Good`), so a language switch re-renders the current state and the status dots never depend on display text.
-- The 1 Hz status poll re-asserts machine truth (`GetConnectedState`, WTS session id, unlock layer) but is **suppressed while connecting and for 5 s after an explicit disconnect** — MSTSC reports `Connected`/`OnDisconnected` asynchronously and the poll would otherwise overwrite the in-flight/terminal status.
+- The 1 Hz status poll re-asserts machine truth (WTS session id, unlock-layer state, the viewer's connection phase) but is **suppressed while connecting** — MSTSC reports `Connected`/`OnDisconnected` asynchronously and the poll would otherwise overwrite the in-flight status — and **only the host owned by the current attempt contributes state**: a host retained across Disconnect carries the old attempt id and must not flicker the UI back to "connected".
 - A **3 s exit watchdog is armed before any teardown work**; the ActiveX can block window destruction during a connect unwind, and the watchdog guarantees process exit on that path. The window also self-heals from the ActiveX owner-disable (it re-enables itself only when no other window of the thread is open, so modal dialogs keep their modality).
 - Agent launch and manual "launch program" both run through Task Scheduler COM (`TASK_RUN_USE_SESSION_ID`); the temp task is deleted in a `finally` with a failure-path sweep, and the launch happens off the UI thread.
 - **Game Mouse has no agent prerequisite to enable**: the toggle starts the pipe listener immediately (the DACL clone-account grant is re-applied first, mirroring startup ordering), and the agent — which launches only after RDP login — completes its handshake when it comes up. Requiring an already-connected agent here was a circular dependency (the agent retries forever against a silent pipe). While the agent is absent the status row reads "game mouse waiting for the replay agent". Settings saves apply game-mouse state **live** through `SettingsService.Changed`, not on the next restart, and the setting is honored only in standard-RDP mode (child-session mode never launches an agent).
@@ -68,17 +69,18 @@ Cursor: ClipCursor(viewer bounds) + ShowCursor(hidden), Alt = temporary release
 
 - **Framing**: 4-byte little-endian length + 1-byte payload type + payload; payloads capped at 1 MB; batches are an 18-byte header (sequence, base ticks, count) plus 16-byte samples (`dx`, `dy`, timestamp). Malformed payloads are logged and dropped — a bad frame never kills the read loop.
 - **Handshake**: the agent presents a 32-byte nonce; the server compares in constant time and answers a 1-byte ACK. No nonce configured, wrong nonce, or **no verdict at all** → rejected/retried (a dropped connection is a retry, never a "success"). Handshake reads are bounded by a 5 s timeout so a silent client cannot wedge the single pipe instance.
-- **Nonce delivery** is out-of-band: written to `%PROGRAMDATA%\AkiSpace\nonce_*.bin` with a DACL built **before** the bytes exist (owner + SYSTEM + clone account read/delete), consumed (read + delete) by the agent, swept at startup and at shutdown. The nonce never appears on the command line (argv leaks into Task Scheduler task XML and the PEB).
-- **Pipe DACL**: primary user + SYSTEM; standard-RDP mode adds the clone account's SID so the cross-user agent can connect. ACL build failure falls back to `PipeOptions.CurrentUserOnly` (fail-closed), never to an open DACL.
-- **Agent reconnection**: when the pipe drops while the primary is still up, the agent reconnects against the same nonce (the primary only rotates the nonce when it launches a *new* agent). An explicit handshake rejection means the nonce is stale — the runner exits instead of hammering the server. If the primary stays unreachable for 10 minutes the runner gives up and exits — the primary relaunches the agent on every RDP login, so the window only prevents an ORPHANED agent (primary exited, child session alive) from retrying forever. Batches queued but not yet replayed when the connection drops are discarded by the consumer itself (a batch dequeued while the pipe is down belongs to the dead connection), and a replay already in flight spans at most one ~8 ms sub-group, so no stale motion or result crosses a reconnect boundary. The consumer is a 2 ms TryRead poll rather than a parked `ReadAllAsync` — re-armed readers after drop bursts can strand on lost/abandoned waiter signals, and a poll cannot. A replaced connection object is disposed before its successor takes over, and every connection exit path (natural EOF, IO error, cancellation) releases the OS pipe handle — with a single-instance listener a leaked instance blocks the next accept.
+- **Nonce + launch delivery** is out-of-band: a DACL-protected `launch_*.json` descriptor carries the pipe name, nonce, owner PID/start time, target session and heartbeat path; the agent reads and deletes it. The nonce never appears on the command line (argv leaks into Task Scheduler task XML and the PEB).
+- **Pipe DACL**: primary user + SYSTEM; standard-RDP mode adds the clone account's SID so the cross-user agent can connect. ACL build failure falls back to `PipeOptions.CurrentUserOnly` (fail-closed), never to an open DACL. Live account changes use `ReconfigureAsync`, which revokes the current connection and starts a new listener generation with the new grant.
+- **Agent lifetime and reconnection**: a launch rotates the grant and revokes any already-authenticated agent — otherwise the old agent would keep the single pipe instance forever. An explicit handshake rejection is terminal. The protected descriptor carries owner identity; the agent also watches a cross-account heartbeat file, so an orphan (primary exited/crashed) stops within seconds instead of waiting for the 10-minute connect horizon. A per-launch mutex rejects duplicate agents.
+- **Connection-bound replay**: each queued batch carries the `PipeConnection` that delivered it. Replay and the result write are linked to that connection's lifetime token; a reconnect never inherits queued work, an in-flight replay is cancelled, and results go back on the SAME connection. Sequence tracking resets per connection. Pacing uses monotonic `Stopwatch` ticks, clamps stale/absurd timestamps to a 50 ms replay window and caps any single delay at 50 ms, so peer data cannot park the FIFO. The primary's send side is a bounded (256) single-writer queue that drops the oldest unsent movement and preserves transmitted order. Every connection exit path releases the OS pipe handle exactly once; concurrent disposers await the same completion.
 
 ## 6　Environment Check & One-Click Unlock (`Services/`)
 
 - Eleven checks (edition, fDenyTSConnections, fSingleSessionPerUser, unlock layer, StartRCM, TermService, firewall, child sessions, listener probe, termsrv version, wrapper hook) run **on a worker thread**; each result carries a stable machine-readable `Id` (never localized) plus localized name/detail.
 - A **verdict card** translates the raw checks into the user's real question — which clone modes work on this machine. On a Home edition without the unlock layer it states that standard RDP is unavailable (child sessions unaffected) and offers the one-click install.
 - **One-click install**: downloads the pinned `sergiye/rdpWrapper` build (v2.15 x64) from its official GitHub release, verifies the SHA-256 recorded at pin time (mismatch aborts before anything executes), then launches it elevated with `-install -offline` — upstream stops/starts TermService and adds the Defender folder exclusion itself. The unlock layer is mutually exclusive with child sessions, and the UI says so before installing.
-- The firewall posture is a **single inbound block rule** on the RDP port with `remoteip=any`: Windows Firewall never inspects loopback traffic, so loopback RDP keeps working while every real remote client is blocked; the default public allow rule is removed so it cannot shadow the block.
-- Verification is **attribute-level over the COM API** (`NetFwPolicy2`): Enabled, Inbound, Block, TCP, the configured port with an **exact single-port scope** (AkiSpace blocks only the RDP port — a wildcard, wider list, or range would block unrelated inbound services, so such a rule under our name is recreated; substring matching would bless a "13389" rule for port 3389), `RemoteAddresses = *` (a narrowed block rule stops blocking everything else), and `Profiles = all`. Failure classification is deliberate: only the documented not-found HRESULT reads as Missing — any other COM failure, including an attribute read blowing up on an existing rule, is Unknown and fails **closed** (never verified, never blindly repaired). A repair run re-reads the installed rule and only reports success on a full attribute match.
+- The firewall posture is **two app-owned inbound block rules** (TCP + UDP) on the RDP port with `remoteip=any`: Windows Firewall never inspects loopback traffic, so loopback RDP keeps working while every real remote client is blocked. Windows' localized built-in rules are neither inspected nor deleted; block rules already take precedence.
+- Verification is **attribute-level over the COM API** (`NetFwPolicy2`): Enabled, Inbound, Block (0), the protocol, the configured port with an **exact single-port scope**, unrestricted remote/local addresses, all profiles, and no program/service/interface narrowing. Only the documented not-found failure (`ERROR_FILE_NOT_FOUND`, usually surfaced as `FileNotFoundException`) reads as Missing; every other failure — including an attribute read on an existing rule — is Unknown and fails **closed**. Repair runs only after the firewall boundary is established: if it fails, enabling RDP and the TermService restart are skipped, and registry values changed by the run are restored.
 
 ## 7　Settings, Themes, Language
 
@@ -96,9 +98,9 @@ Cursor: ClipCursor(viewer bounds) + ShowCursor(hidden), Alt = temporary release
 
 ## 9　Testing
 
-- **113 unit/integration tests** (`tests/AkiSpace.Tests`): IPC frame edge cases (truncation, oversize, negative lengths, nonce validation), **real-pipe lifecycle integration** (natural-EOF stream release, reconnect after a server-side drop, explicit nonce rejection is terminal — no retry, agent discards a queued backlog on disconnect, agent gives up when the primary stays unreachable), **firewall exact-port-scope parsing and COM failure classification** (only FWP_E_NOT_FOUND reads as Missing; everything else fails closed), **connect-attempt ownership gate** (a superseded attempt's cleanup cannot clear a newer attempt's in-flight flag), settings concurrency + corrupt-file healing + DPAPI round-trips + plaintext migration, bilingual catalog key **and placeholder parity**, every XAML/code-referenced key existence (a typo fails the build, not the UI), log rotation, theme-pack completeness, pinned-download constants.
-- **SelfTest** (`tools/AkiSpace.SelfTest`): pure-logic assertions plus an interactive UI smoke (env-check window renders with all checks) and an optional E2E connect, auto-skipped on CI/headless.
-- **End-to-end UIA scenarios** drive the real app on a real desktop: fresh start, multi-instance guard, settings save/reload round-trip, standard-RDP password gate, child-session connect → **real capture-to-clipboard bitmap verification** → disconnect without spurious dialogs, corrupt-settings recovery, maximize/restore layout, and the raw-input registration regression.
+- **166 automated tests** (`tests/AkiSpace.Tests`): IPC frame edge cases and real-pipe lifecycle (natural EOF release, grant rotation revokes a live agent, explicit nonce rejection is terminal, per-connection replay rejects stale results, bounded send order); firewall full-attribute decisions (Block=0, exact port, profiles, documented not-found classification, ordered fix abort/rollback); connection phase and attempt ownership; agent descriptor/heartbeat/owner-loss; settings isolation, DPAPI failure recovery and explicit clear; session selection; verified-installer handoff; localization parity and referenced keys; log rotation and theme completeness.
+- **SelfTest** (`tools/AkiSpace.SelfTest`): default `--pure` is isolated (temporary settings only); `--probe-system` runs read-only machine probes; `--ui-smoke` and `--e2e` are explicit opt-ins, with mutation/E2E still behind their environment gates.
+- **Windows integration** is documented in `docs/testing/windows-acceptance.md`. Real RDP/COM/cross-account behavior is verified only on the listed VM matrix; the repository does not claim those rows have been executed on a developer machine.
 
 ---
 
@@ -136,9 +138,10 @@ AkiSpace.exe --fix-env（提权控制台）────────────�
 ## 2　RDP 查看器宿主（`Controls/RdpActiveXHost.cs`）
 
 - 每次连接创建、每次拆除销毁；通过强制读取 `Handle` 创建 OCX（BetterGI 的 `GetRequiredOcx` 模式），保证任何属性写入前底层窗口已存在。
+- **显式解析文档化的 `Connected` 三态（0 未连接 / 1 已连接 / 2 建立中）**：只有状态 1 视为已连接；状态 2 仍保持连接超时。每次尝试携带所有权代际；被撤销尝试的排队连接体与终态事件会被忽略，因此迟到登录不会在断开后启动 Agent。
 - **连接是工作线程上的重试循环**（3 次，指数退避 1/2/4 秒），每次尝试经 `BeginInvoke` 封送回 UI（STA）线程；每次尝试把**自己的 CTS 以参数**传入连接核心——排队中的委托绝不读取共享的 `_connectCts` 字段，「断开→立刻重连」落在排队与执行之间时，旧尝试不会别名到新连接的令牌，也就不会出现两条连接流同时驱动同一个 ActiveX。
 - `ConnectToChildSession` 经**扩展属性接口**（`IMsRdpExtendedSettings`）设置，并回读打日志确认控件接受。若控件静默回退成普通 TCP 连接，会产生 (516) 一类错误——回读日志就是为暴露这种情况而存在。
-- 事件经单一接收器消费：`OnLoginComplete`(dispId 3) → 已连接；`OnDisconnected`(4) → 上报为失败，**但用户主动断开后的 5 秒内除外**（抑制窗口）；`OnLogonError`(22) 中 −5/−4/−2/3 为非终止提示，不动状态；`OnAutoReconnected`(33) → 视为登录完成。
+- 事件经单一接收器消费：`OnLoginComplete`(dispId 3) → 已连接；`OnDisconnected`(4) → 上报为失败，**但该尝试已被撤销时忽略**（用户主动断开/拆除/新连接——按尝试所有权判定，而非时间窗口）；`OnLogonError`(22) 中 −5/−4/−2/3 为非终止提示，不动状态；`OnAutoReconnected`(33) → 视为登录完成。
 - `AuthenticationLevel = 2`：本地回环证书不匹配会记录告警，绝不静默跳过。
 
 ## 3　连接编排（`App/ConnectionController.cs`）
@@ -146,7 +149,7 @@ AkiSpace.exe --fix-env（提权控制台）────────────�
 控制器拥有连接状态机，只向窗口发出不可变的 `ConnectUiState` 快照；窗口只负责渲染。
 
 - 状态行以**本地化键 + 格式化参数 + 语义级别**（`Idle / InFlight / Good`）存储：切换语言可即时重绘当前状态，状态指示点颜色永远不依赖显示文本。
-- 1Hz 状态轮询负责对齐机器真值（`GetConnectedState`、WTS 会话、解锁层），但在**连接期间与主动断开后 5 秒内被抑制**——MSTSC 的 `Connected`/`OnDisconnected` 是异步的，轮询否则会把进行中/终态覆盖掉。
+- 1Hz 状态轮询负责对齐机器真值（WTS 会话、解锁层、查看器连接相位），但**连接期间被抑制**——MSTSC 的 `Connected`/`OnDisconnected` 是异步的，轮询否则会把进行中状态覆盖掉——且**仅当前尝试所属宿主可贡献状态**：断开时保留的宿主携带旧尝试 id，不得把界面闪回「已连接」。
 - **3 秒退出看门狗在一切清理之前武装**：ActiveX 可能在连接未决时阻塞窗口销毁，看门狗保证该路径下进程必然退出。窗口还会自愈 ActiveX 的 owner-disable（仅当本线程没有其他窗口时才恢复启用，模态对话框的模态性因此保持）。
 - Agent 启动与手动「启动程序」都走 Task Scheduler COM（`TASK_RUN_USE_SESSION_ID`）；临时任务在 `finally` 中删除并有失败兜底清扫，且启动过程不在 UI 线程。
 - **游戏鼠标启用无需 Agent 在线**：开关立即启动管道监听（先重放 DACL 分身账户授权，与启动顺序一致），Agent 在 RDP 登录后启动并完成握手。原先要求「Agent 已连接才能开启」是循环依赖——Agent 对着沉默的管道无限重试。Agent 未接入时状态行显示「游戏鼠标等待回放 Agent 接入」。设置保存经 `SettingsService.Changed` **实时生效**（不用重启），且该设置仅在标准 RDP 模式下生效（子会话模式永不启动 Agent）。
@@ -170,17 +173,18 @@ WM_INPUT（RawInputMonitor，独立 STA 线程，RIDEV_INPUTSINK）
 
 - **帧格式**：4 字节小端长度 + 1 字节载荷类型 + 载荷；载荷上限 1MB；批帧为 18 字节头（序号、基准刻度、数量）加 16 字节样本（`dx`、`dy`、时间戳）。坏载荷记日志后丢弃——一个坏帧不会杀死读循环。
 - **握手**：Agent 出示 32 字节 nonce；服务端常数时间比较并以 1 字节 ACK 应答。未配置 nonce、nonce 错误、**以及完全无应答** → 拒绝/重试（对端断线是重试，绝不是"成功"）。握手读取有 5 秒超时，静默客户端不可能卡死单实例管道。
-- **nonce 投递走带外**：写入 `%PROGRAMDATA%\AkiSpace\nonce_*.bin`，DACL 在字节落盘**之前**构建（owner + SYSTEM + 分身账户的读/删权限），由 Agent 读取后删除，启动与关机各清扫一次。nonce 绝不出现在命令行（argv 会泄漏进计划任务 XML 与进程 PEB）。
-- **管道 DACL**：主用户 + SYSTEM；标准 RDP 模式追加分身账户 SID 以便跨用户 Agent 连接。ACL 构建失败回退 `PipeOptions.CurrentUserOnly`（fail-closed），绝不回退开放 DACL。
-- **Agent 重连**：主进程仍在运行而管道断开时，Agent 用同一 nonce 重连（主进程只在启动*新* Agent 时轮换 nonce）。显式握手拒绝意味着 nonce 已过期——Runner 直接退出，不捶打服务端。主进程持续不可达 10 分钟后 Runner 放弃退出——主进程每次 RDP 登录都会重新拉起 Agent，该窗口只为防止孤儿 Agent（主进程已退出、子会话仍在）无限重试。断线时已排队未回放的批次由消费者自行丢弃（管道断开期间出队的批次属于死连接），进行中的回放至多跨一个 ~8ms 子组，旧动作与旧结果都不会越过重连边界。消费者是 2ms TryRead 轮询而非挂起的 `ReadAllAsync`——丢弃风暴后反复重振的等待者可能因丢失/被弃信号而搁浅，轮询在结构上不可能搁浅。被替换的连接对象在继任者接管前先释放，且连接的每条退出路径（自然 EOF、IO 错误、取消）都释放 OS 管道句柄——单实例监听器下泄漏一个实例就会阻塞下一次 accept。
+- **nonce + 启动投递走带外**：DACL 保护的 `launch_*.json` 描述符携带管道名、nonce、owner PID/启动时间、目标会话与心跳路径，Agent 读取后删除。nonce 绝不出现在命令行（argv 会泄漏进计划任务 XML 与进程 PEB）。
+- **管道 DACL**：主用户 + SYSTEM；标准 RDP 模式追加分身账户 SID。ACL 构建失败回退 `PipeOptions.CurrentUserOnly`（fail-closed），绝不回退开放 DACL。运行中账户变化经 `ReconfigureAsync` 撤销当前连接并以新授权启动新的监听代际。
+- **Agent 生命周期与重连**：每次启动轮换授权并撤销已认证 Agent——否则旧 Agent 会永远占住唯一管道实例。显式握手拒绝为终态。受保护描述符携带 owner 身份；Agent 同时监视跨账户心跳文件，孤儿（主进程退出/崩溃）在数秒内停止，而不是等 10 分钟超时。每 launch id 的互斥体拒绝重复 Agent。
+- **回放绑定连接**：每个排队批次携带投递它的 `PipeConnection`。回放与结果写入链接该连接的 lifetime token；重连不会继承队列、进行中的回放会被取消，结果只回到**同一**连接。序号跟踪按连接重置。节奏使用单调 `Stopwatch`，把过期/异常时间戳限制在 50ms 回放窗口、单次延时上限 50ms，对端数据无法拖住 FIFO。主进程发送端为有界（256）单写者队列，丢弃最旧未发送移动并保持发送顺序。连接每条退出路径只释放一次 OS 句柄；并发释放者等待同一完成。
 
 ## 6　环境检查与一键解锁（`Services/`）
 
 - 11 项检查（系统版本、fDenyTSConnections、fSingleSessionPerUser、解锁层、StartRCM、TermService、防火墙、子会话、监听探测、termsrv 版本、Wrapper hook）**在工作线程执行**；每项结果带稳定的机器可读 `Id`（不参与本地化）与本地化的名称/详情。
 - **结论卡片**把原始检查翻译成用户真正关心的问题——本机哪些分身模式可用。家庭版未装解锁层时，明确告知标准 RDP 不可用（子会话不受影响）并提供一键安装。
 - **一键安装**：从 sergiye/rdpWrapper 官方 GitHub 发布下载钉定版本（v2.15 x64），按发布时记录的 SHA-256 逐字节校验（不符即中止，不执行任何内容），随后提权运行 `-install -offline`——上游安装器自行完成 TermWrap 安装与 TermService 重启及 Defender 目录排除。解锁层与子会话互斥，安装前界面会明确提示。
-- 防火墙策略是 RDP 端口上**一条** `remoteip=any` 的入站阻断规则：Windows 防火墙不检查回环流量，因此回环 RDP 照常工作而所有真实远端被拦；默认公开允许规则会被删除以免干扰。
-- 校验是**基于 COM API 的属性级校验**（`NetFwPolicy2`）：Enabled、入站、Block、TCP、RDP 端口**精确单端口作用域**（AkiSpace 只阻断 RDP 端口——通配、更宽列表或范围会波及无关入站服务，此类同名规则一律重建；子串匹配会把 13389 的规则当成 3389）、`RemoteAddresses = *`（收窄的阻断规则拦不住其余来源）、`Profiles = 全部`。失败分类是刻意设计：只有文档化的 not-found HRESULT 判 Missing，其余 COM 失败（含已有规则的属性读取失败）一律 Unknown 并 **fail-closed**——绝不虚报「已验证」，也不盲目修复。修复完成后重新读取实际规则，只有全属性匹配才报告成功。
+- 防火墙策略是 RDP 端口上的**两条应用自有入站阻断规则**（TCP + UDP），`remoteip=any`：Windows 防火墙不检查回环流量，因此回环 RDP 照常工作而真实远端被拦。Windows 自带规则的本地化名称既不读取也不删除；阻断规则本就优先。
+- 校验是**基于 COM API 的完整属性校验**（`NetFwPolicy2`）：Enabled、入站、Block(0)、协议、RDP 端口**精确单端口作用域**、本地/远端地址不受限、全部配置文件，且无程序/服务/接口收窄。只有文档化的缺失失败（`ERROR_FILE_NOT_FOUND`，通常映射为 `FileNotFoundException`）判 Missing；其余任何失败（含已有规则的属性读取失败）一律 Unknown 并 **fail-closed**。只有防火墙边界建立成功后才继续：失败时跳过启用 RDP 与 TermService 重启，并恢复本次运行修改过的注册表值。
 
 ## 7　设置、主题与语言
 
@@ -198,6 +202,6 @@ WM_INPUT（RawInputMonitor，独立 STA 线程，RIDEV_INPUTSINK）
 
 ## 9　测试
 
-- **113 项单元/集成测试**（`tests/AkiSpace.Tests`）：IPC 帧边界（截断、超长、负长度、nonce 校验）、**真实管道生命周期集成**（自然 EOF 释放流、服务端断开后重连成功、显式 nonce 拒绝为终态不重试、Agent 断线丢弃积压批次、主进程不可达时按期限放弃）、**防火墙精确端口解析与 COM 异常分类**（仅 FWP_E_NOT_FOUND 判 Missing，其余一律 fail-closed）、**连接尝试所有权门**（被取代尝试的清理不会清除新尝试的在途标志）、设置并发 + 损坏自愈 + DPAPI 往返 + 明文迁移、双语目录键位**与占位符对齐**、全部 XAML/代码引用键存在性（拼错键名是构建失败而不是界面显示键名）、日志滚动、调色板完整性、钉定下载常量。
-- **SelfTest**（`tools/AkiSpace.SelfTest`）：纯逻辑断言 + 交互式 UI 冒烟（环境检查窗口完整渲染）+ 可选 E2E 连接，CI/无头环境自动跳过。
-- **端到端 UIA 场景**在真实桌面驱动真实应用：全新启动、多实例守护、设置保存/重载往返、标准 RDP 密码门、子会话连接 → **真实截屏→剪贴板位图验证** → 断开无误弹、损坏设置恢复、最大化/还原布局、原始输入注册回归。
+- **166 项自动化测试**（`tests/AkiSpace.Tests`）：IPC 帧边界与真实管道生命周期（自然 EOF 释放、授权轮换撤销在线 Agent、显式 nonce 拒绝为终态、每连接回放拒绝旧结果、有界发送顺序）；防火墙完整属性判定（Block=0、精确端口、配置文件、文档化缺失分类、有序修复中止/回滚）；连接三态与尝试所有权；Agent 描述符/心跳/owner 丢失；设置隔离、DPAPI 失败恢复与显式清除；会话选择；安装包校验交接；双语对齐与被引用键；日志滚动与主题完整性。
+- **SelfTest**（`tools/AkiSpace.SelfTest`）：默认 `--pure` 完全隔离（仅临时设置）；`--probe-system` 执行只读机器探测；`--ui-smoke` 与 `--e2e` 需显式开启，系统修改/E2E 仍保留各自环境门控。
+- **Windows 集成验收**记录于 `docs/testing/windows-acceptance.md`。真实 RDP/COM/跨账户行为只在列出的 VM 矩阵中验证；仓库不声称这些项目已在开发机执行。

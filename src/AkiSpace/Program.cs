@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using AkiSpace.Common;
+using AkiSpace.Ipc;
 using AkiSpace.Services;
 using AkiSpace.Ui;
 using AkiSpace.Ui.Theme;
@@ -201,20 +202,40 @@ static class Program
         Console.WriteLine("=== AkiSpace Agent (mouse replay) ===");
         Console.ResetColor();
 
-        // Nonce is delivered OUT OF BAND via a DACL-protected temp file (never on the
-        // command line — argv leaks into the Task Scheduler task XML under
-        // %WINDIR%\System32\Tasks and the process PEB). Args: --agent --nonce-file "<path>".
+        // The launch handoff is delivered OUT OF BAND via a DACL-protected file
+        // (never on the command line — argv leaks into the Task Scheduler task XML
+        // and the process PEB). It carries the nonce, pipe name and owner identity.
+        // --nonce-file remains accepted for older launchers/tests.
+        var launchFilePath = GetOptionValue(args, "--launch-file");
         var nonceFilePath = GetOptionValue(args, "--nonce-file");
-        if (string.IsNullOrEmpty(nonceFilePath))
+        AgentLaunchDescriptor? descriptor = null;
+        byte[]? nonce;
+        if (!string.IsNullOrEmpty(launchFilePath))
+        {
+            descriptor = AgentLaunchDescriptor.ReadAndDelete(launchFilePath, out var descriptorError);
+            nonce = descriptor?.TryGetNonce();
+            if (nonce is not { Length: 32 })
+            {
+                Console.ForegroundColor = ConsoleColor.Red;
+                Console.WriteLine($"Error: invalid launch descriptor ({descriptorError ?? "bad nonce"}).");
+                Console.ResetColor();
+                Environment.ExitCode = 2;
+                return;
+            }
+        }
+        else if (!string.IsNullOrEmpty(nonceFilePath))
+        {
+            nonce = Ipc.PipeClient.ReadNonceFromFile(nonceFilePath);
+        }
+        else
         {
             Console.ForegroundColor = ConsoleColor.Red;
-            Console.WriteLine("Error: --nonce-file <path> required");
+            Console.WriteLine("Error: --launch-file <path> (or legacy --nonce-file <path>) required");
             Console.ResetColor();
             Environment.ExitCode = 2;
             return;
         }
 
-        byte[]? nonce = Ipc.PipeClient.ReadNonceFromFile(nonceFilePath);
         if (nonce is not { Length: 32 })
         {
             Console.ForegroundColor = ConsoleColor.Red;
@@ -242,9 +263,34 @@ static class Program
         services.AddSingleton<AgentRunner>();
         using var provider = services.BuildServiceProvider();
 
+        // One agent per launch id. A duplicate is a configuration error, not a
+        // second consumer of the same nonce.
+        Mutex? launchLease = null;
+        if (descriptor is not null)
+        {
+            launchLease = new Mutex(true, @"Local\AkiSpace_Agent_" + descriptor.LaunchId, out var createdNew);
+            if (!createdNew)
+            {
+                Console.WriteLine("Another agent for this launch is already running; exiting.");
+                launchLease.Dispose();
+                Environment.ExitCode = 3;
+                return;
+            }
+        }
+
+        var client = provider.GetRequiredService<Ipc.PipeClient>();
+        if (descriptor is not null) client.PipeName = descriptor.PipeName;
+
         var agent = provider.GetRequiredService<AgentRunner>();
         var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+        Task? lifetimeMonitor = descriptor is null
+            ? null
+            : AgentLifetimeMonitor.MonitorAsync(descriptor, () =>
+            {
+                Console.WriteLine("Primary owner is gone; stopping the replay agent.");
+                cts.Cancel();
+            }, cts.Token);
 
         try
         {
@@ -256,6 +302,15 @@ static class Program
             Console.WriteLine($"Agent error: {ex.Message}");
             Console.ResetColor();
             Environment.ExitCode = 1;
+        }
+        finally
+        {
+            cts.Cancel();
+            if (lifetimeMonitor is not null)
+            {
+                try { lifetimeMonitor.GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
+            }
+            launchLease?.Dispose();
         }
 
         Console.WriteLine("Agent exiting.");
@@ -307,6 +362,8 @@ static class Program
         services.AddSingleton<ChildSessionManager>();
         services.AddSingleton<EnvironmentVerifier>();
         services.AddSingleton<ProcessLauncher>();
+        services.AddSingleton<ISessionInventory, WindowsSessionInventory>();
+        services.AddSingleton<SessionResolver>();
         services.AddSingleton<RdpWrapperInstaller>();
         services.AddSingleton<Input.IRawInputMonitor, Input.RawInputMonitor>();
         services.AddSingleton<Input.CursorCapture>();

@@ -1,0 +1,44 @@
+name: Package candidate
+
+# Manual only. Produces reviewable ZIP candidates; it never creates a release.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version label (without leading v)"
+        required: true
+        default: "0.9.0"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore / build / test
+        shell: pwsh
+        run: ./scripts/Test.ps1 -Configuration Release
+
+      - name: Package
+        shell: pwsh
+        run: ./scripts/Package.ps1 -Version "${{ inputs.version }}" -OutputDirectory release
+
+      - name: Smoke
+        shell: pwsh
+        run: ./scripts/Smoke.ps1 -ReleaseDirectory release
+
+      - name: Upload candidates
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-candidates
+          path: release
+          retention-days: 14

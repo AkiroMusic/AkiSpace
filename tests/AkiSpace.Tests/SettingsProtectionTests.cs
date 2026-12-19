@@ -43,15 +43,40 @@ public sealed class SettingsProtectionTests
     }
 
     [Theory]
-    [InlineData("")]
     [InlineData("DPAPI:")]                    // prefix + empty base64 body
     [InlineData("DPAPI:not-valid-base64!!!")] // prefix + non-base64 garbage
     [InlineData("DPAPI:AAECAw==fake")]        // plausible-but-invalid blob
-    public void Unprotect_ReturnsLiteral_OnUndecryptableInput(string stored)
+    public void UndecryptableInput_NeverReturnsCiphertext(string stored)
     {
-        // Never throws: corrupt / foreign-machine blobs fall back to the literal
-        // so the caller can log the warning.
-        Assert.Equal(stored, SettingsProtection.Unprotect(stored));
+        // A failed unprotect must NOT hand the DPAPI:... blob to RDP as a password.
+        var result = SettingsProtection.Decode(stored);
+        Assert.Equal(SettingsProtection.PasswordStatus.Unavailable, result.Status);
+        Assert.Equal(string.Empty, result.Value);
+        Assert.Equal(string.Empty, SettingsProtection.Unprotect(stored));
+    }
+
+    [Fact]
+    public void Decode_Empty_IsEmpty()
+    {
+        var result = SettingsProtection.Decode("");
+        Assert.Equal(SettingsProtection.PasswordStatus.Empty, result.Status);
+        Assert.Equal("", result.Value);
+    }
+
+    [Fact]
+    public void Decode_LegacyPlaintext_IsMarkedForUpgrade()
+    {
+        var result = SettingsProtection.Decode("legacy-plain");
+        Assert.Equal(SettingsProtection.PasswordStatus.PlaintextLegacy, result.Status);
+        Assert.Equal("legacy-plain", result.Value);
+    }
+
+    [Fact]
+    public void Decode_Protected_RoundTripsAsDecoded()
+    {
+        var result = SettingsProtection.Decode(SettingsProtection.Protect("pw-roundtrip"));
+        Assert.Equal(SettingsProtection.PasswordStatus.Decoded, result.Status);
+        Assert.Equal("pw-roundtrip", result.Value);
     }
 
     [Fact]

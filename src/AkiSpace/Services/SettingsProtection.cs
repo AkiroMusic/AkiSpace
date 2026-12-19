@@ -18,6 +18,20 @@ public static class SettingsProtection
 {
     public const string Prefix = "DPAPI:";
 
+    public enum PasswordStatus
+    {
+        Empty,
+        PlaintextLegacy,
+        Decoded,
+        Unavailable,
+    }
+
+    /// <summary>
+    /// Explicit credential state. Unavailable carries an EMPTY value — the caller
+    /// must prompt again and must never submit the stored ciphertext as a password.
+    /// </summary>
+    public readonly record struct PasswordResult(PasswordStatus Status, string Value);
+
     /// <summary>Encrypts a plaintext value, returning <c>DPAPI:&lt;base64&gt;</c>.</summary>
     public static string Protect(string plaintext)
     {
@@ -28,25 +42,32 @@ public static class SettingsProtection
     }
 
     /// <summary>
-    /// Decrypts a <c>DPAPI:</c>-prefixed value back to plaintext. If the input
-    /// is not prefixed (older plaintext format), returns it unchanged. If DPAPI
-    /// decryption fails (different user, machine change, corrupt blob), returns
-    /// the literal input and lets the caller log a warning.
+    /// Decodes a stored credential without ever returning ciphertext as plaintext.
+    /// A failed DPAPI unprotect (different user/machine, corrupt blob) yields
+    /// Unavailable with an empty value, so the connect flow re-prompts.
     /// </summary>
-    public static string Unprotect(string stored)
+    public static PasswordResult Decode(string stored)
     {
-        if (string.IsNullOrEmpty(stored)) return stored;
-        if (!stored.StartsWith(Prefix, StringComparison.Ordinal)) return stored;
+        if (string.IsNullOrEmpty(stored)) return new(PasswordStatus.Empty, string.Empty);
+        if (!stored.StartsWith(Prefix, StringComparison.Ordinal))
+            return new(PasswordStatus.PlaintextLegacy, stored);
+
         try
         {
             var b64 = stored.Substring(Prefix.Length);
             var protectedBytes = Convert.FromBase64String(b64);
             var plainBytes = ProtectedData.Unprotect(protectedBytes, optionalEntropy: null, DataProtectionScope.CurrentUser);
-            return Encoding.UTF8.GetString(plainBytes);
+            return new(PasswordStatus.Decoded, Encoding.UTF8.GetString(plainBytes));
         }
         catch
         {
-            return stored;  // fall back to literal; caller logs
+            return new(PasswordStatus.Unavailable, string.Empty);
         }
     }
+
+    /// <summary>
+    /// Decrypts a <c>DPAPI:</c>-prefixed value back to plaintext. Kept for callers
+    /// that only need the value; new code should use <see cref="Decode"/>.
+    /// </summary>
+    public static string Unprotect(string stored) => Decode(stored).Value;
 }

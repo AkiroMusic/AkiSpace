@@ -131,7 +131,12 @@
                                 </StackPanel>
                                 <TextBlock Grid.Row="1" Grid.Column="0" Style="{StaticResource RowLabel.Top}" Text="{loc:Loc Set_Password}" />
                                 <StackPanel Grid.Row="1" Grid.Column="1">
-                                    <PasswordBox x:Name="PbPassword" Style="{StaticResource Input.PasswordBox}" Width="260" HorizontalAlignment="Left" />
+                                    <StackPanel Orientation="Horizontal">
+                                        <PasswordBox x:Name="PbPassword" Style="{StaticResource Input.PasswordBox}" Width="260" HorizontalAlignment="Left"
+                                                     PasswordChanged="OnPasswordChanged" />
+                                        <Button x:Name="BtnClearPassword" Content="{loc:Loc Set_ClearPassword}"
+                                                Style="{StaticResource Btn.Ghost}" Margin="8,0,0,0" Click="OnClearPassword" />
+                                    </StackPanel>
                                     <TextBlock Style="{StaticResource Text.Tertiary}" Text="{loc:Loc Set_PasswordHint}" Margin="0,3,0,0" TextWrapping="Wrap" />
                                 </StackPanel>
                             </Grid>
@@ -204,6 +209,9 @@
                     BorderBrush="{DynamicResource Brush.GlassBorder}" BorderThickness="0,1,0,0"
                     Padding="24,12">
                 <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                    <TextBlock x:Name="SaveError" Visibility="Collapsed" VerticalAlignment="Center"
+                               Margin="0,0,16,0" TextWrapping="Wrap" MaxWidth="520"
+                               Foreground="{DynamicResource Brush.TextSecondary}" />
                     <Button x:Name="BtnCancel" Content="{loc:Loc Set_Cancel}" Style="{StaticResource Btn.Ghost}" MinWidth="90"
                             Click="OnCancel" IsCancel="True" />
                     <Button x:Name="BtnSave" Content="{loc:Loc Set_Save}" Style="{StaticResource Btn.Primary}" MinWidth="100"
